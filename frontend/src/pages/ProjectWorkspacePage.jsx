@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   ArrowLeft,
   Boxes,
+  Building2,
   CheckCircle2,
   Cuboid,
   Download,
   FileSpreadsheet,
+  GitCompareArrows,
   Layers,
   Plus,
   Ruler,
@@ -23,6 +25,8 @@ import { QuantitiesTable } from '../components/quantities/QuantitiesTable';
 import { ElementEditModal } from '../components/quantities/ElementEditModal';
 import { ImportCenterPanel } from '../components/import/ImportCenterPanel';
 import { AuditPendenciesPanel } from '../components/audit/AuditPendenciesPanel';
+import { VerticalContinuityPanel } from '../components/continuity/VerticalContinuityPanel';
+import { RevisionComparePanel } from '../components/revisions/RevisionComparePanel';
 
 const DIST_META = {
   PILLAR: { label: 'Pilares', bar: 'bg-techblue-400', dot: 'bg-techblue-400', text: 'text-techblue-300' },
@@ -68,7 +72,7 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
       setProjectMeta(proj);
       setWorkspace(ws);
 
-      const cadFiles = (ws.files || []).filter((f) => ['DXF', 'DWG'].includes(f.file_format));
+      const cadFiles = (ws.files || []).filter((f) => ['DXF', 'DWG', 'IFC', 'PDF'].includes(f.file_format));
       if (cadFiles.length > 0 && (!selectedFileId || !cadFiles.some((f) => f.id === selectedFileId))) {
         setSelectedFileId(cadFiles[0].id);
       } else if (cadFiles.length === 0) {
@@ -214,6 +218,8 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
   const tabs = [
     { id: 'viewer', label: 'Visualizador Técnico', icon: Layers, badge: workspace.files.length },
     { id: 'quantities', label: 'Central de Quantitativos', icon: Table2, badge: s.elements_active },
+    { id: 'continuity', label: 'Continuidade 3D', icon: Building2, badge: workspace.project?.floors?.length || null },
+    { id: 'compare', label: 'Comparar Revisões', icon: GitCompareArrows, badge: (projectMeta?.revisions?.length || 0) >= 2 ? projectMeta.revisions.length : null },
     { id: 'import', label: 'Central de Importação', icon: UploadCloud, badge: null },
     {
       id: 'audit',
@@ -476,7 +482,7 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
       {/* Tab Content */}
       {activeTab === 'viewer' && (
         <CadTechnicalViewer
-          files={workspace.files.filter((f) => ['DXF', 'DWG'].includes(f.file_format))}
+          files={workspace.files.filter((f) => ['DXF', 'DWG', 'IFC', 'PDF'].includes(f.file_format))}
           selectedFileId={selectedFileId}
           onSelectFile={setSelectedFileId}
           viewerData={viewerData}
@@ -488,6 +494,31 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
           canEdit={canEdit}
           canValidate={canValidate}
           validatingId={validatingId}
+        />
+      )}
+
+      {activeTab === 'continuity' && (
+        <VerticalContinuityPanel
+          revisionId={revisionId}
+          canEdit={canEdit}
+          onHeightsApplied={loadWorkspace}
+          onJumpToElement={(elId) => {
+            const target = workspace.elements.find((e) => e.id === elId);
+            if (target?.origin?.source_file_id) setSelectedFileId(target.origin.source_file_id);
+            setSelectedElementId(elId);
+            setActiveTab('viewer');
+          }}
+        />
+      )}
+
+      {activeTab === 'compare' && (
+        <RevisionComparePanel
+          projectId={projectId}
+          revisions={projectMeta?.revisions || []}
+          currentRevisionId={revisionId}
+          canExport={canExport}
+          canCreateRevision={canWriteProj}
+          onCreateRevision={handleCreateNewRevision}
         />
       )}
 

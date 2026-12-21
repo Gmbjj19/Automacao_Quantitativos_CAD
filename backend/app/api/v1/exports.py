@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import TenantContext, require_permission
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.exporters.excel_exporter import generate_revision_excel
+from app.engine.revision_diff import compare_revisions
+from app.exporters.excel_exporter import generate_revision_diff_excel, generate_revision_excel
 from app.models.governance import AuditFinding, ExportArtifact
 from app.models.ingestion import ProjectFile
 from app.models.project import ProjectRevision, StructuralProject, Work
@@ -306,3 +307,137 @@ def download_export(
         filename=artifact.filename,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@router.post("/projects/{project_id}/revisions/compare/excel", status_code=status.HTTP_201_CREATED)
+def export_revision_diff_excel(
+    project_id: str,
+    base_revision_id: str,
+    target_revision_id: str,
+    ctx: TenantContext = Depends(require_permission("exports:generate")),
+    db: Session = Depends(get_db),
+):
+    """Export an Enterprise 3-tab Excel Revision Diff workbook (R00 vs R01) with SHA-256 vault."""
+    base_rev = (
+        db.query(ProjectRevision)
+        .filter(
+            ProjectRevision.id == base_revision_id,
+            ProjectRevision.project_id == project_id,
+            ProjectRevision.company_id == ctx.company_id,
+        )
+        .first()
+    )
+    target_rev = (
+        db.query(ProjectRevision)
+        .filter(
+            ProjectRevision.id == target_revision_id,
+            ProjectRevision.project_id == project_id,
+            ProjectRevision.company_id == ctx.company_id,
+        )
+        .first()
+    )
+    if not base_rev or not target_rev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Revisões para comparação não encontradas.")
+
+    project = db.get(StructuralProject, project_id)
+    work = db.get(Work, project.work_id) if project else None
+    if not project or not work:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Projeto ou obra não encontrados.")
+
+    def _flat(el: StructuralElement) -> dict:
+        return {
+            "id": el.id,
+            "floor_id": el.floor_id,
+            "floor_name": el.floor.name if el.floor else None,
+            "source_handle": el.source_handle,
+            "element_type": el.element_type,
+            "subtype": el.subtype,
+            "tag": el.tag,
+            "continuity": el.continuity,
+            "width_m": el.width_m,
+            "length_m": el.length_m,
+            "height_m": el.height_m,
+            "diameter_m": el.diameter_m,
+            "thickness_m": el.thickness_m,
+            "section_area_m2": el.section_area_m2,
+            "concrete_volume_m3": el.concrete_volume_m3,
+            "formwork_area_m2": el.formwork_area_m2,
+            "steel_weight_kg": el.steel_weight_kg,
+            "is_excluded_from_totals": el.is_excluded_from_totals,
+            "geometry": el.geometry_json,
+        }
+
+    base_els = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == base_rev.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+    target_els = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == target_rev.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+
+    diff_data = compare_revisions(
+        {"id": base_rev.id, "revision_code": base_rev.revision_code, "status": base_rev.status},
+        {"id": target_rev.id, "revision_code": target_rev.revision_code, "status": target_rev.status},
+        [_flat(e) for e in base_els],
+        [_flat(e) for e in target_els],
+    )
+    xlsx_bytes = generate_revision_diff_excel(
+        company_name=ctx.company.name,
+        work_name=work.name,
+        project_name=project.name,
+        diff_data=diff_data,
+    )
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    filename = f"SQI_Diff_{project.code}_{base_rev.revision_code}_vs_{target_rev.revision_code}_{ts}.xlsx"
+    storage = StorageService()
+    storage_key, sha256_hash, size_bytes = storage.save_bytes(
+        company_id=ctx.company_id,
+        category="exports",
+        scope_id=target_rev.id,
+        original_filename=filename,
+        content=xlsx_bytes,
+    )
+
+    artifact = ExportArtifact(
+        company_id=ctx.company_id,
+        revision_id=target_rev.id,
+        generated_by=ctx.user.id,
+        export_format="EXCEL_DIFF",
+        filename=filename,
+        sha256_hash=sha256_hash,
+        storage_key=storage_key,
+        summary_json={
+            "size_bytes": size_bytes,
+            "base_revision": base_rev.revision_code,
+            "target_revision": target_rev.revision_code,
+            "delta_concrete_m3": diff_data["summary"]["delta_concrete_m3"],
+        },
+    )
+    db.add(artifact)
+    db.flush()
+    record_operation_audit(
+        db,
+        action="EXCEL_DIFF_EXPORT_GENERATED",
+        resource_type="export_artifact",
+        resource_id=artifact.id,
+        company_id=ctx.company_id,
+        actor_user_id=ctx.user.id,
+        ip_address=ctx.ip_address,
+        details={"filename": filename, "base": base_rev.revision_code, "target": target_rev.revision_code},
+    )
+    db.commit()
+
+    return {
+        "id": artifact.id,
+        "revision_id": artifact.revision_id,
+        "export_format": artifact.export_format,
+        "filename": artifact.filename,
+        "sha256_hash": artifact.sha256_hash,
+        "size_bytes": size_bytes,
+        "download_url": f"{get_settings().api_prefix}/exports/{artifact.id}/download",
+        "created_at": artifact.created_at,
+    }

@@ -17,6 +17,8 @@ from app.engine.math_engine import (
     calculate_ramp_quantities,
     calculate_slab_quantities,
 )
+from app.engine.revision_diff import compare_revisions
+from app.engine.vertical_continuity import analyze_vertical_continuity
 from app.models.governance import AuditFinding, OperationAuditLog
 from app.models.ingestion import ProcessingJob, ProjectFile
 from app.models.project import Floor, ProjectRevision, StructuralProject, Work
@@ -714,3 +716,249 @@ def list_operation_audit_logs(
         }
         for l in logs
     ]
+
+
+def _flatten_element_for_engine(el: StructuralElement) -> dict:
+    return {
+        "id": el.id,
+        "floor_id": el.floor_id,
+        "floor_name": el.floor.name if el.floor else None,
+        "source_file_id": el.source_file_id,
+        "source_filename": el.source_file.original_filename if el.source_file else None,
+        "source_handle": el.source_handle,
+        "element_type": el.element_type,
+        "subtype": el.subtype,
+        "tag": el.tag,
+        "continuity": el.continuity,
+        "width_m": el.width_m,
+        "length_m": el.length_m,
+        "height_m": el.height_m,
+        "diameter_m": el.diameter_m,
+        "thickness_m": el.thickness_m,
+        "section_area_m2": el.section_area_m2,
+        "perimeter_m": el.perimeter_m,
+        "level_start_m": el.level_start_m,
+        "level_end_m": el.level_end_m,
+        "concrete_volume_m3": el.concrete_volume_m3,
+        "formwork_area_m2": el.formwork_area_m2,
+        "steel_weight_kg": el.steel_weight_kg,
+        "is_excluded_from_totals": el.is_excluded_from_totals,
+        "geometry": el.geometry_json,
+    }
+
+
+@router.get("/revisions/{revision_id}/vertical-continuity")
+def get_revision_vertical_continuity(
+    revision_id: str,
+    ctx: TenantContext = Depends(require_permission("elements:read")),
+    db: Session = Depends(get_db),
+):
+    """Run 3D Multi-Floor Vertical Continuity & automatic ΔZ ceiling-height audit."""
+    revision = (
+        db.query(ProjectRevision)
+        .filter(ProjectRevision.id == revision_id, ProjectRevision.company_id == ctx.company_id)
+        .first()
+    )
+    if not revision:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Revisão não encontrada.")
+
+    project = db.get(StructuralProject, revision.project_id)
+    floors_data = [
+        {
+            "id": fl.id,
+            "name": fl.name,
+            "sequence_order": fl.sequence_order,
+            "elevation_start_m": fl.elevation_start_m,
+            "elevation_end_m": fl.elevation_end_m,
+            "ceiling_height_m": fl.ceiling_height_m,
+        }
+        for fl in (project.floors if project else [])
+    ]
+    elements = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == revision.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+    return analyze_vertical_continuity(
+        floors_data,
+        [_flatten_element_for_engine(e) for e in elements],
+    )
+
+
+@router.post("/revisions/{revision_id}/vertical-continuity/apply-heights")
+def apply_vertical_delta_z_heights(
+    revision_id: str,
+    ctx: TenantContext = Depends(require_permission("elements:write")),
+    db: Session = Depends(get_db),
+):
+    """Apply inter-floor ΔZ heights computed from real Z elevations and recalculate affected pillars."""
+    revision = (
+        db.query(ProjectRevision)
+        .filter(ProjectRevision.id == revision_id, ProjectRevision.company_id == ctx.company_id)
+        .first()
+    )
+    if not revision:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Revisão não encontrada.")
+
+    project = db.get(StructuralProject, revision.project_id)
+    floors_db = list(project.floors) if project else []
+    floors_map = {fl.id: fl for fl in floors_db}
+    elements = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == revision.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+
+    analysis = analyze_vertical_continuity(
+        [
+            {
+                "id": fl.id,
+                "name": fl.name,
+                "sequence_order": fl.sequence_order,
+                "elevation_start_m": fl.elevation_start_m,
+                "elevation_end_m": fl.elevation_end_m,
+                "ceiling_height_m": fl.ceiling_height_m,
+            }
+            for fl in floors_db
+        ],
+        [_flatten_element_for_engine(e) for e in elements],
+    )
+
+    criteria = dict(revision.measurement_criteria_snapshot or {})
+    updated_floors = 0
+    updated_pillars = 0
+
+    for fl_info in analysis["floors_ordered"]:
+        dz = fl_info.get("computed_delta_z_m")
+        if dz is None:
+            continue
+        fid = fl_info.get("floor_id")
+        if fid and fid in floors_map:
+            fl_obj = floors_map[fid]
+            fl_obj.ceiling_height_m = dz
+            if fl_info.get("effective_elevation_m") is not None:
+                fl_obj.elevation_start_m = fl_info["effective_elevation_m"]
+                fl_obj.elevation_end_m = round(fl_info["effective_elevation_m"] + dz, 4)
+            updated_floors += 1
+
+        # Recalculate pillars belonging to this level
+        lvl_name = fl_info["name"]
+        for el in elements:
+            if el.element_type != "PILLAR" or el.is_excluded_from_totals:
+                continue
+            matches_level = (fid and el.floor_id == fid) or (
+                not fid and (el.source_file and el.source_file.original_filename == lvl_name)
+            )
+            if not matches_level:
+                continue
+            el.height_m = dz
+            if fl_info.get("effective_elevation_m") is not None:
+                el.level_start_m = fl_info["effective_elevation_m"]
+                el.level_end_m = round(fl_info["effective_elevation_m"] + dz, 4)
+            origin_str = f"{el.source_file.original_filename if el.source_file else 'CAD'} | ΔZ Auto ({lvl_name})"
+            vol, form, mems = calculate_pillar_quantities(
+                subtype=el.subtype,
+                width_m=el.width_m,
+                length_m=el.length_m,
+                diameter_m=el.diameter_m,
+                section_area_m2=el.section_area_m2,
+                perimeter_m=el.perimeter_m,
+                height_m=dz,
+                criteria=criteria,
+                source_origin=origin_str,
+            )
+            el.concrete_volume_m3 = vol
+            el.formwork_area_m2 = form
+            db.query(CalculationMemory).filter(
+                CalculationMemory.element_id == el.id,
+                CalculationMemory.metric_type.in_(["CONCRETE_VOLUME", "FORMWORK_AREA"]),
+            ).delete(synchronize_session=False)
+            for m in mems:
+                db.add(
+                    CalculationMemory(
+                        company_id=ctx.company_id,
+                        element_id=el.id,
+                        metric_type=m.metric_type,
+                        inputs_json=m.inputs,
+                        formula_expression=m.formula_expression,
+                        raw_result=m.raw_result,
+                        final_result=m.final_result,
+                        unit=m.unit,
+                        source_origin=m.source_origin,
+                        algorithm_version=m.algorithm_version,
+                        validation_status=el.validation_status,
+                        is_manual_override=False,
+                        override_reason=f"Pé-direito ΔZ={dz:.2f}m aplicado via Continuidade Vertical 3D.",
+                    )
+                )
+            _refresh_element_validation_lock(db, el)
+            updated_pillars += 1
+
+    record_operation_audit(
+        db,
+        action="VERTICAL_DELTA_Z_APPLIED",
+        resource_type="project_revision",
+        resource_id=revision.id,
+        company_id=ctx.company_id,
+        actor_user_id=ctx.user.id,
+        ip_address=ctx.ip_address,
+        details={"updated_floors": updated_floors, "updated_pillars": updated_pillars},
+    )
+    db.commit()
+    return {
+        "updated_floors": updated_floors,
+        "updated_pillars": updated_pillars,
+        "message": f"Pé-direito ΔZ aplicado em {updated_floors} pavimento(s) e {updated_pillars} pilar(es) recalculado(s).",
+    }
+
+
+@router.get("/projects/{project_id}/revisions/compare")
+def compare_project_revisions(
+    project_id: str,
+    base_revision_id: str,
+    target_revision_id: str,
+    ctx: TenantContext = Depends(require_permission("elements:read")),
+    db: Session = Depends(get_db),
+):
+    """Compare two revisions (e.g. R00 vs R01) of the same project deterministically."""
+    base_rev = (
+        db.query(ProjectRevision)
+        .filter(
+            ProjectRevision.id == base_revision_id,
+            ProjectRevision.project_id == project_id,
+            ProjectRevision.company_id == ctx.company_id,
+        )
+        .first()
+    )
+    target_rev = (
+        db.query(ProjectRevision)
+        .filter(
+            ProjectRevision.id == target_revision_id,
+            ProjectRevision.project_id == project_id,
+            ProjectRevision.company_id == ctx.company_id,
+        )
+        .first()
+    )
+    if not base_rev or not target_rev:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Revisão base ou revisão comparada não encontrada neste projeto.",
+        )
+
+    base_els = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == base_rev.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+    target_els = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == target_rev.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+
+    return compare_revisions(
+        {"id": base_rev.id, "revision_code": base_rev.revision_code, "status": base_rev.status},
+        {"id": target_rev.id, "revision_code": target_rev.revision_code, "status": target_rev.status},
+        [_flatten_element_for_engine(e) for e in base_els],
+        [_flatten_element_for_engine(e) for e in target_els],
+    )

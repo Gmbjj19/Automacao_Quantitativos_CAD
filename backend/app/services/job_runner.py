@@ -25,6 +25,7 @@ from app.engine.beam_recognizer import recognize_beams
 from app.engine.dwg_converter import convert_dwg_to_dxf
 from app.engine.dxf_parser import parse_dxf_file
 from app.engine.foundation_recognizer import recognize_foundations
+from app.engine.ifc_parser import parse_ifc_file
 from app.engine.math_engine import (
     ALGORITHM_VERSION,
     CalculationMemoryRecord,
@@ -36,6 +37,7 @@ from app.engine.math_engine import (
     calculate_steel_detailed,
     calculate_steel_estimated,
 )
+from app.engine.pdf_vector_parser import parse_pdf_vector_file
 from app.engine.pillar_recognizer import recognize_pillars
 from app.engine.rebar_schedule_extractor import extract_rebar_from_dxf
 from app.engine.slab_recognizer import recognize_slabs_and_ramps
@@ -200,6 +202,15 @@ def execute_dxf_pipeline_job(
                 f"{conv.message} Iniciando leitura geométrica DXF...",
                 db_session=db_session,
             )
+        elif ctx["file_format"] == "PDF":
+            _update_job_progress(
+                job_id,
+                "PREFLIGHT_AND_PARSE",
+                15,
+                f"Extraindo vetores e textos do PDF técnico '{ctx['original_filename']}' via PyMuPDF...",
+                db_session=db_session,
+                set_running=True,
+            )
         else:
             _update_job_progress(
                 job_id,
@@ -210,13 +221,43 @@ def execute_dxf_pipeline_job(
                 set_running=True,
             )
 
-        # Stage 1: Heavy CPU — DXF Parse & Pre-Flight (with Company Custom Layer Template!)
-        parse_result = parse_dxf_file(
-            parse_target_path,
-            unit_override=unit_override,
-            scale_override=scale_override,
-            custom_layer_mapping=ctx["criteria"].get("cad_layer_mapping"),
-        )
+        # Stage 1: Heavy CPU — DXF or Vector PDF Parse & Pre-Flight
+        if ctx["file_format"] == "PDF":
+            parse_result = parse_pdf_vector_file(
+                parse_target_path,
+                scale_override=scale_override,
+                custom_layer_mapping=ctx["criteria"].get("cad_layer_mapping"),
+            )
+            if parse_result.preflight.get("is_raster_scan"):
+                owns_r = db_session is None
+                db_r = db_session or SessionLocal()
+                try:
+                    j_r = db_r.get(ProcessingJob, job_id)
+                    pf_r = db_r.get(ProjectFile, ctx["file_id"])
+                    msg = (
+                        "PDF digitalizado (imagem raster) detectado com menos de 20 entidades vetoriais. "
+                        "Nenhuma dimensão foi estimada automaticamente — aguarda calibração de escala/OCR."
+                    )
+                    if pf_r:
+                        pf_r.status = "UPLOADED"
+                        pf_r.preflight_report = {**parse_result.preflight, "message": msg}
+                    if j_r:
+                        j_r.status = "COMPLETED_WITH_WARNINGS"
+                        j_r.finished_at = datetime.now(timezone.utc)
+                        j_r.result_summary = {"is_raster_scan": True, "message": msg}
+                        _append_stage_log(j_r, "PDF_RASTER_REQUIRES_OCR", 100, msg)
+                    db_r.commit()
+                finally:
+                    if owns_r:
+                        db_r.close()
+                return
+        else:
+            parse_result = parse_dxf_file(
+                parse_target_path,
+                unit_override=unit_override,
+                scale_override=scale_override,
+                custom_layer_mapping=ctx["criteria"].get("cad_layer_mapping"),
+            )
         if dwg_meta:
             parse_result.preflight["dwg_conversion"] = dwg_meta
 
@@ -773,6 +814,7 @@ def execute_dxf_pipeline_job(
             db_w.flush()
 
             # Bulk ORM persistence (pre-assigned UUIDs + single add_all -> eliminates 300+ flush roundtrips!)
+            rec_source = "PDF_VECTOR_DETERMINISTIC" if ctx["file_format"] == "PDF" else "DXF_DETERMINISTIC"
             temp_to_db_id: dict[str, str] = {}
             new_elements: list[StructuralElement] = []
             new_memories: list[CalculationMemory] = []
@@ -787,7 +829,7 @@ def execute_dxf_pipeline_job(
                         revision_id=ctx["revision_id"],
                         floor_id=ctx["floor_id"],
                         source_file_id=ctx["file_id"],
-                        recognition_source="DXF_DETERMINISTIC",
+                        recognition_source=rec_source,
                         **el_kwargs,
                     )
                 )
@@ -833,6 +875,31 @@ def execute_dxf_pipeline_job(
                     )
                 )
             db_w.add_all(new_findings)
+            if ctx["file_format"] == "PDF" and parse_result.preflight.get("pdf_scale_source") in (
+                "DEFAULT_1_50_UNVERIFIED",
+                "ABNT_DIMENSION_CALIBRATED",
+            ):
+                db_w.add(
+                    AuditFinding(
+                        company_id=ctx["company_id"],
+                        revision_id=ctx["revision_id"],
+                        element_id=None,
+                        file_id=ctx["file_id"],
+                        code="PDF_SCALE_VERIFY",
+                        severity="WARNING",
+                        title="Conferir escala inferida do PDF Vetorial",
+                        description=(
+                            f"PDF vetorial convertido usando escala 1:{int(parse_result.preflight.get('pdf_scale_denominator', 50))} "
+                            f"(origem: {parse_result.preflight.get('pdf_scale_source')}). "
+                            f"Caso a prancha tenha outra escala, informe o denominador em 'Fator de Escala' e reprocesse."
+                        ),
+                        evidence_json={
+                            "scale_denominator": parse_result.preflight.get("pdf_scale_denominator"),
+                            "scale_source": parse_result.preflight.get("pdf_scale_source"),
+                        },
+                        status="OPEN",
+                    )
+                )
 
             pf_w.status = "PROCESSED"
             rev_w.status = "PENDING_VALIDATION"
@@ -905,4 +972,466 @@ def execute_dxf_pipeline_job(
                 db_e.commit()
         finally:
             if owns_err:
+                db_e.close()
+
+
+def execute_ifc_pipeline_job(
+    job_id: str,
+    *,
+    db_session: Session | None = None,
+) -> None:
+    """Native BIM/IFC 3D Pipeline via IfcOpenShell -> Deterministic Math Engine -> Bulk DB Persist."""
+    owns = db_session is None
+    db_read = db_session or SessionLocal()
+    try:
+        job = db_read.get(ProcessingJob, job_id)
+        if not job:
+            return
+        project_file = db_read.get(ProjectFile, job.file_id)
+        revision = db_read.get(ProjectRevision, job.revision_id)
+        if not project_file or not revision:
+            job.status = "FAILED"
+            job.error_message = "Arquivo ou revisão não encontrados."
+            db_read.commit()
+            return
+        project = db_read.get(StructuralProject, revision.project_id)
+        ctx = {
+            "company_id": project_file.company_id,
+            "project_id": revision.project_id,
+            "revision_id": revision.id,
+            "file_id": project_file.id,
+            "floor_id": project_file.floor_id,
+            "triggered_by": job.triggered_by,
+            "original_filename": project_file.original_filename,
+            "storage_key": project_file.storage_key,
+            "criteria": dict(revision.measurement_criteria_snapshot or {}),
+            "default_height": project_file.default_height_m or (project.default_floor_height_m if project else None),
+        }
+    finally:
+        if owns:
+            db_read.close()
+
+    try:
+        _update_job_progress(
+            job_id,
+            "IFC_BIM_PARSE",
+            20,
+            f"Lendo modelo BIM/IFC '{ctx['original_filename']}' via IfcOpenShell...",
+            db_session=db_session,
+            set_running=True,
+        )
+        storage = StorageService()
+        disk_path = storage.get_file_path(ctx["company_id"], ctx["storage_key"])
+        ifc_res = parse_ifc_file(disk_path)
+
+        _update_job_progress(
+            job_id,
+            "IFC_MATH_AND_AUDIT",
+            60,
+            (
+                f"Modelo {ifc_res.schema} lido: {len(ifc_res.storeys)} pavimentos e "
+                f"{len(ifc_res.elements)} elementos estruturais BIM. Executando motor matemático..."
+            ),
+            db_session=db_session,
+        )
+
+        # Compute deterministic quantities & cross-check Qto NetVolume
+        criteria = ctx["criteria"]
+        steel_est_enabled = bool(criteria.get("steel_estimation_enabled", False))
+        counts_by_type = {"PILLAR": 0, "BEAM": 0, "SLAB": 0, "RAMP": 0, "FOUNDATION": 0, "SPECIAL": 0}
+        total_concrete = 0.0
+        total_formwork = 0.0
+        total_steel = 0.0
+
+        computed_rows: list[tuple[str, str | None, dict[str, Any], list[CalculationMemoryRecord]]] = []
+        audit_rows: list[dict[str, Any]] = []
+
+        for el in ifc_res.elements:
+            origin_str = f"{ctx['original_filename']} | {el.ifc_class} | GlobalId:{el.global_id}"
+            vol: float | None = None
+            form: float | None = None
+            mems: list[CalculationMemoryRecord] = []
+
+            if el.element_type == "PILLAR":
+                h_eff = el.height_m or ctx["default_height"]
+                vol, form, mems = calculate_pillar_quantities(
+                    subtype=el.subtype,
+                    width_m=el.width_m,
+                    length_m=el.length_m,
+                    diameter_m=el.diameter_m,
+                    section_area_m2=el.section_area_m2,
+                    perimeter_m=el.perimeter_m,
+                    height_m=h_eff,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+            elif el.element_type == "BEAM":
+                vol, form, mems = calculate_beam_quantities(
+                    width_m=el.width_m,
+                    height_m=el.height_m,
+                    length_m=el.length_m,
+                    subtype=el.subtype,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+            elif el.element_type == "SLAB":
+                vol, form, mems = calculate_slab_quantities(
+                    gross_area_m2=el.section_area_m2,
+                    thickness_m=el.thickness_m,
+                    subtype=el.subtype,
+                    perimeter_m=el.perimeter_m,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+            elif el.element_type == "RAMP":
+                vol, form, mems = calculate_ramp_quantities(
+                    projected_area_m2=el.section_area_m2,
+                    thickness_m=el.thickness_m,
+                    slope_pct=el.slope_pct or 0.0,
+                    perimeter_m=el.perimeter_m,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+            elif el.element_type == "FOUNDATION":
+                vol, form, mems = calculate_foundation_quantities(
+                    subtype=el.subtype,
+                    length_m=el.length_m,
+                    width_m=el.width_m,
+                    height_m=el.height_m,
+                    diameter_m=el.diameter_m,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+            elif el.element_type == "SPECIAL":
+                if el.subtype == "STRUCTURAL_WALL" and el.width_m and el.length_m and el.height_m:
+                    vol = round(el.width_m * el.length_m * el.height_m, 4)
+                    form = round(2.0 * el.length_m * el.height_m, 4)
+                    mems = [
+                        CalculationMemoryRecord(
+                            metric_type="CONCRETE_VOLUME",
+                            inputs={"width_m": el.width_m, "length_m": el.length_m, "height_m": el.height_m},
+                            formula_expression="V = espessura × comprimento × altura",
+                            raw_result=el.width_m * el.length_m * el.height_m,
+                            final_result=vol,
+                            unit="m3",
+                            source_origin=origin_str,
+                            algorithm_version=ALGORITHM_VERSION,
+                            validation_status="PENDING_VALIDATION",
+                        ),
+                        CalculationMemoryRecord(
+                            metric_type="FORMWORK_AREA",
+                            inputs={"length_m": el.length_m, "height_m": el.height_m},
+                            formula_expression="F = 2 × comprimento × altura",
+                            raw_result=2.0 * el.length_m * el.height_m,
+                            final_result=form,
+                            unit="m2",
+                            source_origin=origin_str,
+                            algorithm_version=ALGORITHM_VERSION,
+                            validation_status="PENDING_VALIDATION",
+                        ),
+                    ]
+                elif el.qto_net_volume_m3 is not None and el.qto_net_volume_m3 > 0:
+                    vol = round(el.qto_net_volume_m3, 4)
+                    form = 0.0
+                    mems = [
+                        CalculationMemoryRecord(
+                            metric_type="CONCRETE_VOLUME",
+                            inputs={"ifc_qto_net_volume_m3": el.qto_net_volume_m3},
+                            formula_expression="V = Qto_NetVolume (BIM IFC 3D BRep)",
+                            raw_result=el.qto_net_volume_m3,
+                            final_result=vol,
+                            unit="m3",
+                            source_origin=origin_str,
+                            algorithm_version=ALGORITHM_VERSION,
+                            validation_status="PENDING_VALIDATION",
+                        )
+                    ]
+
+            # Cross-check computed concrete volume vs IFC Qto_NetVolume when both exist
+            if vol is not None and el.qto_net_volume_m3 is not None and el.qto_net_volume_m3 > 0.01:
+                diff_pct = abs(vol - el.qto_net_volume_m3) / el.qto_net_volume_m3 * 100.0
+                if diff_pct > 5.0:
+                    audit_rows.append(
+                        {
+                            "temp_id": el.temp_id,
+                            "code": "IFC_QUANTITY_DISCREPANCY",
+                            "severity": "WARNING",
+                            "title": f"Divergência de volume BIM vs Motor em {el.tag}",
+                            "description": (
+                                f"Motor matemático calculou {vol:.4f} m³, mas a propriedade Qto NetVolume do IFC "
+                                f"declara {el.qto_net_volume_m3:.4f} m³ (diferença de {diff_pct:.1f}%)."
+                            ),
+                            "evidence": {
+                                "computed_m3": vol,
+                                "ifc_qto_net_volume_m3": el.qto_net_volume_m3,
+                                "diff_pct": round(diff_pct, 2),
+                                "global_id": el.global_id,
+                            },
+                        }
+                    )
+
+            steel_kg: float | None = None
+            steel_src = "NONE"
+            if steel_est_enabled and vol is not None and vol > 0 and el.element_type in ("PILLAR", "BEAM", "SLAB", "FOUNDATION"):
+                rate_map = {
+                    "PILLAR": float(criteria.get("steel_rate_pillar_kg_m3", 115.0)),
+                    "BEAM": float(criteria.get("steel_rate_beam_kg_m3", 95.0)),
+                    "SLAB": float(criteria.get("steel_rate_slab_kg_m3", 75.0)),
+                    "FOUNDATION": float(criteria.get("steel_rate_foundation_kg_m3", 70.0)),
+                }
+                steel_kg, s_mem = calculate_steel_estimated(
+                    concrete_volume_m3=vol,
+                    rate_kg_per_m3=rate_map[el.element_type],
+                    element_type=el.element_type,
+                    criteria=criteria,
+                    source_origin=origin_str,
+                )
+                steel_src = "ESTIMATED"
+                mems.append(s_mem)
+
+            val_status = "PENDING_VALIDATION" if vol is not None else "CRITICAL_BLOCKED"
+            if vol is None:
+                audit_rows.append(
+                    {
+                        "temp_id": el.temp_id,
+                        "code": "MISSING_BIM_DIMENSIONS",
+                        "severity": "CRITICAL",
+                        "title": f"Dimensões incompletas no IFC para {el.tag}",
+                        "description": f"Elemento {el.ifc_class} (GlobalId {el.global_id}) não forneceu dimensões suficientes para cálculo determinístico.",
+                        "evidence": {"ifc_class": el.ifc_class, "global_id": el.global_id},
+                    }
+                )
+            else:
+                total_concrete += vol
+            if form is not None:
+                total_formwork += form
+            if steel_kg is not None:
+                total_steel += steel_kg
+            counts_by_type[el.element_type] = counts_by_type.get(el.element_type, 0) + 1
+
+            computed_rows.append(
+                (
+                    el.temp_id,
+                    el.storey_name,
+                    {
+                        "element_type": el.element_type,
+                        "subtype": el.subtype,
+                        "tag": el.tag,
+                        "continuity": el.continuity,
+                        "width_m": el.width_m,
+                        "length_m": el.length_m,
+                        "height_m": el.height_m,
+                        "diameter_m": el.diameter_m,
+                        "thickness_m": el.thickness_m,
+                        "section_area_m2": el.section_area_m2,
+                        "perimeter_m": el.perimeter_m,
+                        "level_start_m": el.storey_elevation_m,
+                        "quantity": 1,
+                        "is_excluded_from_totals": False,
+                        "concrete_volume_m3": vol,
+                        "formwork_area_m2": form,
+                        "steel_weight_kg": steel_kg,
+                        "steel_source": steel_src,
+                        "confidence_score": el.confidence_score,
+                        "validation_status": val_status,
+                        "source_layer": el.source_layer,
+                        "source_handle": el.global_id,
+                        "geometry_json": el.geometry_json,
+                        "raw_metadata_json": el.raw_metadata,
+                    },
+                    mems,
+                )
+            )
+
+        # Atomic DB write transaction (including auto-syncing IfcBuildingStorey -> Floor records!)
+        owns_w = db_session is None
+        db_w = db_session or SessionLocal()
+        try:
+            job_w = db_w.get(ProcessingJob, job_id)
+            pf_w = db_w.get(ProjectFile, ctx["file_id"])
+            rev_w = db_w.get(ProjectRevision, ctx["revision_id"])
+            if not job_w or not pf_w or not rev_w:
+                return
+
+            # Auto-sync IFC storeys to project Floors
+            existing_floors = (
+                db_w.query(Floor)
+                .filter(Floor.project_id == ctx["project_id"], Floor.company_id == ctx["company_id"])
+                .all()
+            )
+            floor_id_by_name = {fl.name.strip().upper(): fl.id for fl in existing_floors}
+            for s_idx, st in enumerate(ifc_res.storeys):
+                key_u = st.name.strip().upper()
+                if key_u not in floor_id_by_name:
+                    next_elev = ifc_res.storeys[s_idx + 1].elevation_m if s_idx + 1 < len(ifc_res.storeys) else None
+                    calc_h = round(next_elev - st.elevation_m, 4) if (next_elev is not None and 1.5 <= (next_elev - st.elevation_m) <= 15.0) else ctx["default_height"]
+                    new_fl = Floor(
+                        company_id=ctx["company_id"],
+                        project_id=ctx["project_id"],
+                        name=st.name,
+                        sequence_order=st.sequence_order,
+                        elevation_start_m=st.elevation_m,
+                        elevation_end_m=next_elev,
+                        ceiling_height_m=calc_h,
+                    )
+                    db_w.add(new_fl)
+                    db_w.flush()
+                    floor_id_by_name[key_u] = new_fl.id
+
+            pf_w.detected_unit = ifc_res.preflight["detected_unit"]
+            pf_w.effective_unit = "m"
+            pf_w.detected_scale = 1.0
+            pf_w.preflight_report = ifc_res.preflight
+            pf_w.viewer_geometry_json = ifc_res.viewer_geometry
+            pf_w.metadata_json = {
+                "bim_schema": ifc_res.schema,
+                "storeys_count": len(ifc_res.storeys),
+                "entity_counts": ifc_res.preflight["entity_counts"],
+                "bounds_m": ifc_res.preflight["bounds_m"],
+            }
+
+            # Clean previous runs for same file
+            db_w.query(AuditFinding).filter(
+                AuditFinding.company_id == ctx["company_id"],
+                AuditFinding.file_id == ctx["file_id"],
+            ).delete(synchronize_session=False)
+            for old_el in (
+                db_w.query(StructuralElement)
+                .filter(StructuralElement.company_id == ctx["company_id"], StructuralElement.source_file_id == ctx["file_id"])
+                .all()
+            ):
+                db_w.delete(old_el)
+            db_w.flush()
+
+            temp_to_db_id: dict[str, str] = {}
+            new_els: list[StructuralElement] = []
+            new_mems: list[CalculationMemory] = []
+            for temp_id, storey_name, el_kwargs, mems in computed_rows:
+                el_uuid = str(uuid.uuid4())
+                temp_to_db_id[temp_id] = el_uuid
+                resolved_fid = (
+                    floor_id_by_name.get(storey_name.strip().upper())
+                    if storey_name
+                    else ctx["floor_id"]
+                )
+                new_els.append(
+                    StructuralElement(
+                        id=el_uuid,
+                        company_id=ctx["company_id"],
+                        revision_id=ctx["revision_id"],
+                        floor_id=resolved_fid,
+                        source_file_id=ctx["file_id"],
+                        recognition_source="IFC_BIM_DETERMINISTIC",
+                        **el_kwargs,
+                    )
+                )
+                for m in mems:
+                    new_mems.append(
+                        CalculationMemory(
+                            company_id=ctx["company_id"],
+                            element_id=el_uuid,
+                            metric_type=m.metric_type,
+                            inputs_json=m.inputs,
+                            formula_expression=m.formula_expression,
+                            raw_result=m.raw_result,
+                            final_result=m.final_result,
+                            unit=m.unit,
+                            source_origin=m.source_origin,
+                            algorithm_version=m.algorithm_version,
+                            validation_status=m.validation_status,
+                            is_manual_override=False,
+                        )
+                    )
+
+            db_w.add_all(new_els)
+            db_w.flush()
+            db_w.add_all(new_mems)
+
+            crit_n = 0
+            new_auds: list[AuditFinding] = []
+            for ar in audit_rows:
+                if ar["severity"] == "CRITICAL":
+                    crit_n += 1
+                new_auds.append(
+                    AuditFinding(
+                        company_id=ctx["company_id"],
+                        revision_id=ctx["revision_id"],
+                        element_id=temp_to_db_id.get(ar["temp_id"]),
+                        file_id=ctx["file_id"],
+                        code=ar["code"],
+                        severity=ar["severity"],
+                        title=ar["title"],
+                        description=ar["description"],
+                        evidence_json=ar["evidence"],
+                        status="OPEN",
+                    )
+                )
+            db_w.add_all(new_auds)
+
+            pf_w.status = "PROCESSED"
+            rev_w.status = "PENDING_VALIDATION"
+            summary = {
+                "bim_schema": ifc_res.schema,
+                "cad_profile": ifc_res.preflight["cad_profile"],
+                "reader_mode": "IFCOPENSHELL_BIM_3D",
+                "storeys_synced": len(ifc_res.storeys),
+                "elements_active": len(new_els),
+                "pillars_active": counts_by_type["PILLAR"],
+                "beams_active": counts_by_type["BEAM"],
+                "slabs_active": counts_by_type["SLAB"],
+                "ramps_active": counts_by_type["RAMP"],
+                "foundations_active": counts_by_type["FOUNDATION"],
+                "special_active": counts_by_type["SPECIAL"],
+                "concrete_volume_m3": round(total_concrete, 4),
+                "formwork_area_m2": round(total_formwork, 4),
+                "steel_weight_kg": round(total_steel, 3),
+                "audit_findings_total": len(new_auds),
+                "audit_findings_critical": crit_n,
+                "effective_unit": "m",
+            }
+            job_w.result_summary = summary
+            job_w.status = "COMPLETED_WITH_WARNINGS" if new_auds else "COMPLETED"
+            job_w.finished_at = datetime.now(timezone.utc)
+            _append_stage_log(
+                job_w,
+                "COMPLETED",
+                100,
+                (
+                    f"BIM/IFC ({ifc_res.schema}) finalizado: {len(ifc_res.storeys)} pavimentos, "
+                    f"{counts_by_type['PILLAR']} pilares, {counts_by_type['BEAM']} vigas, "
+                    f"{counts_by_type['SLAB']} lajes, {counts_by_type['FOUNDATION']} fundações | "
+                    f"{total_concrete:.3f} m³ concreto | {total_formwork:.2f} m² fôrma."
+                ),
+            )
+            record_operation_audit(
+                db_w,
+                action="IFC_BIM_PIPELINE_COMPLETED",
+                resource_type="processing_job",
+                resource_id=job_w.id,
+                company_id=ctx["company_id"],
+                actor_user_id=ctx["triggered_by"],
+                details={"file_id": ctx["file_id"], "summary": summary},
+            )
+            db_w.commit()
+        finally:
+            if owns_w:
+                db_w.close()
+
+    except Exception as exc:
+        logger.exception("IFC BIM pipeline failed", extra={"job_id": job_id})
+        owns_e = db_session is None
+        db_e = db_session or SessionLocal()
+        try:
+            job_e = db_e.get(ProcessingJob, job_id)
+            if job_e:
+                job_e.status = "FAILED"
+                job_e.error_message = str(exc)
+                job_e.finished_at = datetime.now(timezone.utc)
+                _append_stage_log(job_e, "FAILED", 100, f"Erro no processamento IFC: {exc}")
+                pf_e = db_e.get(ProjectFile, job_e.file_id)
+                if pf_e:
+                    pf_e.status = "REJECTED"
+                db_e.commit()
+        finally:
+            if owns_e:
                 db_e.close()

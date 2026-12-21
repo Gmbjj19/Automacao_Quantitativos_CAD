@@ -715,3 +715,149 @@ def generate_revision_excel(payload: dict[str, Any]) -> bytes:
     output = io.BytesIO()
     wb.save(output)
     return output.getvalue()
+
+
+def generate_revision_diff_excel(
+    *,
+    company_name: str,
+    work_name: str,
+    project_name: str,
+    diff_data: dict[str, Any],
+) -> bytes:
+    """Generate a 3-sheet Enterprise Revision Comparison Workbook (R00 vs R01)."""
+    wb = Workbook()
+    base_code = diff_data["base_revision"]["revision_code"]
+    target_code = diff_data["target_revision"]["revision_code"]
+    s = diff_data["summary"]
+
+    # Sheet 1: Resumo Comparativo
+    ws_sum = wb.active
+    ws_sum.title = "Resumo Comparativo"
+    _style_title_banner(
+        ws_sum,
+        f"COMPARATIVO DE REVISÕES — {base_code} vs {target_code}",
+        f"{company_name} | Obra: {work_name} | Projeto: {project_name}",
+        6,
+    )
+    headers_s1 = ["Indicador", f"Base ({base_code})", f"Comparada ({target_code})", "Variação (Δ)", "Variação (%)", "Observação"]
+    for ci, h in enumerate(headers_s1, start=1):
+        ws_sum.cell(row=4, column=ci, value=h)
+    _style_header_row(ws_sum, 4, 6)
+
+    rows_s1 = [
+        ("Concreto Total (m³)", s["base_concrete_m3"], s["target_concrete_m3"], s["delta_concrete_m3"], s["delta_concrete_pct"], "#,##0.000", "Volume ativo sem dupla contagem"),
+        ("Fôrmas Totais (m²)", s["base_formwork_m2"], s["target_formwork_m2"], s["delta_formwork_m2"], s["delta_formwork_pct"], "#,##0.00", "Área de fôrma calculada"),
+        ("Aço Total (kg)", s["base_steel_kg"], s["target_steel_kg"], s["delta_steel_kg"], s["delta_steel_pct"], "#,##0.00", "Aço detalhado/informado NBR 7480"),
+        ("Elementos Ativos (un)", s["base_elements_count"], s["target_elements_count"], s["target_elements_count"] - s["base_elements_count"], None, "#,##0", f"+{s['added_count']} novos | -{s['removed_count']} removidos | {s['modified_count']} alterados"),
+    ]
+    for r_idx, (lbl, vb, vt, dv, dpct, num_fmt, obs) in enumerate(rows_s1, start=5):
+        ws_sum.cell(row=r_idx, column=1, value=lbl).font = Font(bold=True)
+        c_b = ws_sum.cell(row=r_idx, column=2, value=vb)
+        c_t = ws_sum.cell(row=r_idx, column=3, value=vt)
+        c_d = ws_sum.cell(row=r_idx, column=4, value=dv)
+        c_b.number_format = num_fmt
+        c_t.number_format = num_fmt
+        c_d.number_format = f"+{num_fmt};-{num_fmt};0"
+        c_d.font = Font(bold=True, color="B91C1C" if dv > 0 else ("15803D" if dv < 0 else "334155"))
+        ws_sum.cell(row=r_idx, column=5, value=f"{dpct:+.2f}%" if dpct is not None else "-")
+        ws_sum.cell(row=r_idx, column=6, value=obs)
+        for ci in range(1, 7):
+            ws_sum.cell(row=r_idx, column=ci).border = CELL_BORDER
+    _auto_fit_columns(ws_sum)
+
+    # Sheet 2: Deltas por Tipo e Pavimento
+    ws_grp = wb.create_sheet("Deltas por Tipo e Pavimento")
+    _style_title_banner(
+        ws_grp,
+        f"CONSOLIDAÇÃO DE VARIAÇÕES ({base_code} → {target_code})",
+        "Variação de concreto, fôrma e contagem de alterações agrupadas por tipologia e pavimento",
+        9,
+    )
+    g_headers = ["Agrupamento", f"Concreto {base_code} (m³)", f"Concreto {target_code} (m³)", "Δ Concreto (m³)", f"Fôrma {base_code} (m²)", f"Fôrma {target_code} (m²)", "Δ Fôrma (m²)", "Alterados", "Novos / Remov."]
+    for ci, h in enumerate(g_headers, start=1):
+        ws_grp.cell(row=4, column=ci, value=h)
+    _style_header_row(ws_grp, 4, 9)
+
+    r_cur = 5
+    for section_title, rows_list in [("POR TIPOLOGIA ESTRUTURAL", diff_data["by_type"]), ("POR PAVIMENTO", diff_data["by_floor"])]:
+        ws_grp.cell(row=r_cur, column=1, value=section_title).font = Font(bold=True, color=COLOR_TECH_BLUE)
+        for ci in range(1, 10):
+            ws_grp.cell(row=r_cur, column=ci).fill = PatternFill(start_color=COLOR_TOTAL_BG, end_color=COLOR_TOTAL_BG, fill_type="solid")
+        r_cur += 1
+        for row in rows_list:
+            ws_grp.cell(row=r_cur, column=1, value=row["key"]).font = Font(bold=True)
+            ws_grp.cell(row=r_cur, column=2, value=row["base_concrete_m3"]).number_format = "#,##0.000"
+            ws_grp.cell(row=r_cur, column=3, value=row["target_concrete_m3"]).number_format = "#,##0.000"
+            cd = ws_grp.cell(row=r_cur, column=4, value=row["delta_concrete_m3"])
+            cd.number_format = "+#,##0.000;-#,##0.000;0.000"
+            cd.font = Font(bold=True, color="B91C1C" if row["delta_concrete_m3"] > 0 else ("15803D" if row["delta_concrete_m3"] < 0 else "334155"))
+            ws_grp.cell(row=r_cur, column=5, value=row["base_formwork_m2"]).number_format = "#,##0.00"
+            ws_grp.cell(row=r_cur, column=6, value=row["target_formwork_m2"]).number_format = "#,##0.00"
+            cf = ws_grp.cell(row=r_cur, column=7, value=row["delta_formwork_m2"])
+            cf.number_format = "+#,##0.00;-#,##0.00;0.00"
+            ws_grp.cell(row=r_cur, column=8, value=row["modified"])
+            ws_grp.cell(row=r_cur, column=9, value=f"+{row['added']} / -{row['removed']}")
+            for ci in range(1, 10):
+                ws_grp.cell(row=r_cur, column=ci).border = CELL_BORDER
+            r_cur += 1
+    _auto_fit_columns(ws_grp)
+
+    # Sheet 3: Detalhamento Diff Elemento a Elemento
+    ws_det = wb.create_sheet("Detalhamento Diff")
+    _style_title_banner(
+        ws_det,
+        f"RASTREAMENTO ELEMENTO A ELEMENTO ({base_code} vs {target_code})",
+        "Todos os elementos adicionados, removidos, modificados e inalterados com Δ exato",
+        12,
+    )
+    d_headers = [
+        "Status Diff", "Elemento", "Tipo", "Pavimento",
+        f"Dimensões {base_code}", f"Dimensões {target_code}",
+        f"Conc. {base_code} (m³)", f"Conc. {target_code} (m³)", "Δ Concreto (m³)",
+        f"Fôrma {base_code} (m²)", f"Fôrma {target_code} (m²)", "Δ Fôrma (m²)",
+    ]
+    for ci, h in enumerate(d_headers, start=1):
+        ws_det.cell(row=4, column=ci, value=h)
+    _style_header_row(ws_det, 4, 12)
+
+    diff_colors = {
+        "ADDED": ("DCFCE7", "166534"),
+        "REMOVED": ("FEE2E2", "991B1B"),
+        "MODIFIED": ("FEF3C7", "92400E"),
+        "UNCHANGED": ("F1F5F9", "475569"),
+    }
+    items = diff_data.get("items", [])
+    for r_idx, it in enumerate(items, start=5):
+        cs = ws_det.cell(row=r_idx, column=1, value=it["status"])
+        bg, fg = diff_colors.get(it["status"], ("F1F5F9", "334155"))
+        cs.fill = PatternFill(start_color=bg, end_color=bg, fill_type="solid")
+        cs.font = Font(name="Calibri", size=9, bold=True, color=fg)
+        ws_det.cell(row=r_idx, column=2, value=it["tag"]).font = Font(bold=True)
+        ws_det.cell(row=r_idx, column=3, value=it["element_type"])
+        ws_det.cell(row=r_idx, column=4, value=it["floor_name"])
+        ws_det.cell(row=r_idx, column=5, value=it["base_dims"])
+        ws_det.cell(row=r_idx, column=6, value=it["target_dims"])
+        ws_det.cell(row=r_idx, column=7, value=it["base_concrete_m3"]).number_format = "#,##0.0000"
+        ws_det.cell(row=r_idx, column=8, value=it["target_concrete_m3"]).number_format = "#,##0.0000"
+        ws_det.cell(row=r_idx, column=9, value=it["delta_concrete_m3"]).number_format = "+#,##0.0000;-#,##0.0000;0.0000"
+        ws_det.cell(row=r_idx, column=10, value=it["base_formwork_m2"]).number_format = "#,##0.00"
+        ws_det.cell(row=r_idx, column=11, value=it["target_formwork_m2"]).number_format = "#,##0.00"
+        ws_det.cell(row=r_idx, column=12, value=it["delta_formwork_m2"]).number_format = "+#,##0.00;-#,##0.00;0.00"
+        for ci in range(1, 13):
+            ws_det.cell(row=r_idx, column=ci).border = CELL_BORDER
+
+    tot_r = max(5, 5 + len(items))
+    ws_det.cell(row=tot_r, column=1, value="TOTAL Δ").font = Font(bold=True)
+    ws_det.cell(row=tot_r, column=9, value=f"=SUM(I5:I{tot_r - 1})" if items else 0.0).number_format = "+#,##0.000;-#,##0.000;0.000"
+    ws_det.cell(row=tot_r, column=12, value=f"=SUM(L5:L{tot_r - 1})" if items else 0.0).number_format = "+#,##0.00;-#,##0.00;0.00"
+    for ci in range(1, 13):
+        ws_det.cell(row=tot_r, column=ci).fill = PatternFill(start_color=COLOR_TOTAL_BG, end_color=COLOR_TOTAL_BG, fill_type="solid")
+        ws_det.cell(row=tot_r, column=ci).border = TOTAL_BORDER
+    ws_det.freeze_panes = "A5"
+    if items:
+        ws_det.auto_filter.ref = f"A4:L{4 + len(items)}"
+    _auto_fit_columns(ws_det)
+
+    output = io.BytesIO()
+    wb.save(output)
+    return output.getvalue()

@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.models.ingestion import ProcessingJob, ProjectFile
 from app.models.project import Floor, ProjectRevision
 from app.services.audit_log_service import record_operation_audit
-from app.services.job_runner import execute_dxf_pipeline_job
+from app.services.job_runner import execute_dxf_pipeline_job, execute_ifc_pipeline_job
 from app.services.storage_service import StorageService
 
 
@@ -161,13 +161,19 @@ async def upload_project_file(
     db.add(pf)
     db.flush()
 
-    if file_format in ("DXF", "DWG"):
+    if file_format in ("DXF", "DWG", "IFC", "PDF"):
+        jtype_map = {
+            "DXF": "DXF_PIPELINE",
+            "DWG": "DWG_TO_DXF_PIPELINE",
+            "IFC": "IFC_BIM_PIPELINE",
+            "PDF": "PDF_VECTOR_PIPELINE",
+        }
         job = ProcessingJob(
             company_id=ctx.company_id,
             revision_id=revision.id,
             file_id=pf.id,
             triggered_by=ctx.user.id,
-            job_type="DWG_TO_DXF_PIPELINE" if file_format == "DWG" else "DXF_PIPELINE",
+            job_type=jtype_map[file_format],
             status="QUEUED",
             progress_pct=5,
             current_stage="QUEUED",
@@ -176,7 +182,7 @@ async def upload_project_file(
         db.flush()
     else:
         roadmap_note = (
-            f"Arquivo {file_format} versionado e armazenado com SHA-256. Extração automatizada prevista na Etapa 05 (Visão/OCR/IFC)."
+            f"Arquivo raster {file_format} versionado e armazenado com SHA-256. Extração assistida por IA/OCR prevista na Sprint E5."
         )
         pf.preflight_report = {
             "format_detected": file_format,
@@ -215,7 +221,14 @@ async def upload_project_file(
     )
     db.commit()
 
-    if file_format in ("DXF", "DWG"):
+    if file_format == "IFC":
+        if run_sync:
+            execute_ifc_pipeline_job(job.id, db_session=db)
+            db.refresh(pf)
+            db.refresh(job)
+        else:
+            background_tasks.add_task(execute_ifc_pipeline_job, job.id)
+    elif file_format in ("DXF", "DWG", "PDF"):
         if run_sync:
             execute_dxf_pipeline_job(
                 job.id,
@@ -293,18 +306,27 @@ def reprocess_file(
     )
     if not pf:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo não encontrado.")
-    if pf.file_format not in ("DXF", "DWG"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reprocessamento geométrico ativo para arquivos DXF e DWG.")
+    if pf.file_format not in ("DXF", "DWG", "IFC", "PDF"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reprocessamento geométrico ativo para arquivos DXF, DWG, IFC e PDF vetorial.",
+        )
 
     if default_height_m is not None:
         pf.default_height_m = default_height_m
 
+    jtype_map = {
+        "DXF": "DXF_PIPELINE",
+        "DWG": "DWG_TO_DXF_PIPELINE",
+        "IFC": "IFC_BIM_PIPELINE",
+        "PDF": "PDF_VECTOR_PIPELINE",
+    }
     job = ProcessingJob(
         company_id=ctx.company_id,
         revision_id=pf.revision_id,
         file_id=pf.id,
         triggered_by=ctx.user.id,
-        job_type="DXF_PIPELINE",
+        job_type=jtype_map[pf.file_format],
         status="QUEUED",
         progress_pct=5,
         current_stage="QUEUED",
@@ -324,16 +346,23 @@ def reprocess_file(
     )
     db.commit()
 
-    if run_sync:
-        execute_dxf_pipeline_job(job.id, unit_override=unit_override, scale_override=scale_override, db_session=db)
-        db.refresh(job)
+    if pf.file_format == "IFC":
+        if run_sync:
+            execute_ifc_pipeline_job(job.id, db_session=db)
+            db.refresh(job)
+        else:
+            background_tasks.add_task(execute_ifc_pipeline_job, job.id)
     else:
-        background_tasks.add_task(
-            execute_dxf_pipeline_job,
-            job.id,
-            unit_override=unit_override,
-            scale_override=scale_override,
-        )
+        if run_sync:
+            execute_dxf_pipeline_job(job.id, unit_override=unit_override, scale_override=scale_override, db_session=db)
+            db.refresh(job)
+        else:
+            background_tasks.add_task(
+                execute_dxf_pipeline_job,
+                job.id,
+                unit_override=unit_override,
+                scale_override=scale_override,
+            )
     return _serialize_job(job)
 
 

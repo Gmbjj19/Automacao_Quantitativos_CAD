@@ -102,9 +102,11 @@ export function ImportCenterPanel({
             <div>
               <h3 className="text-sm font-display font-bold text-white">Central de Importação Inteligente</h3>
               <p className="text-xs text-silver-400 mt-0.5">
-                Pipeline geométrico ativo para <span className="font-mono text-techblue-300">.DXF</span> e{' '}
-                <span className="font-mono text-techblue-300">.DWG</span> (conversão automática) + cofre SHA-256 para{' '}
-                <span className="font-mono text-silver-300">.PDF, .IFC, .PNG, .JPG</span>.
+                Pipeline geométrico ativo para <span className="font-mono text-techblue-300">.DXF</span>,{' '}
+                <span className="font-mono text-techblue-300">.DWG</span>,{' '}
+                <span className="font-mono text-emerald-300">.IFC (BIM 3D)</span> e{' '}
+                <span className="font-mono text-amber-300">.PDF (Vetorial)</span> + cofre SHA-256 para{' '}
+                <span className="font-mono text-silver-300">.PNG, .JPG</span>.
               </p>
             </div>
           </div>
@@ -152,8 +154,10 @@ export function ImportCenterPanel({
             </div>
           ) : (
             <div className="text-sm font-medium text-silver-100">
-              Arraste sua prancha estrutural <span className="font-mono text-techblue-300">.DXF</span> ou{' '}
-              <span className="font-mono text-techblue-300">.DWG</span> aqui
+              Arraste sua prancha <span className="font-mono text-techblue-300">.DXF</span>,{' '}
+              <span className="font-mono text-techblue-300">.DWG</span>, modelo{' '}
+              <span className="font-mono text-emerald-300">.IFC</span> ou{' '}
+              <span className="font-mono text-amber-300">.PDF vetorial</span> aqui
             </div>
           )}
 
@@ -323,9 +327,25 @@ export function ImportCenterPanel({
                       {pfReport.reader_mode && (
                         <MetaPill
                           label="Leitor"
-                          value={pfReport.reader_mode === 'FAST_STREAMING_ASCII' ? 'Fast Stream v2' : 'ezdxf Full'}
+                          value={
+                            pfReport.reader_mode === 'FAST_STREAMING_ASCII'
+                              ? 'Fast Stream v2'
+                              : pfReport.reader_mode === 'IFCOPENSHELL_BIM_3D'
+                              ? 'IfcOpenShell BIM 3D'
+                              : pfReport.reader_mode === 'PYMUPDF_VECTOR_IR'
+                              ? 'PyMuPDF Vetorial'
+                              : pfReport.reader_mode === 'PYMUPDF_RASTER_SCAN'
+                              ? 'PDF Raster (Scan)'
+                              : 'ezdxf Full'
+                          }
                           accent
                         />
+                      )}
+                      {pfReport.storeys_count > 0 && (
+                        <MetaPill label="Pavimentos BIM" value={`${pfReport.storeys_count} nível(is)`} accent />
+                      )}
+                      {pfReport.pdf_scale_denominator && (
+                        <MetaPill label="Escala PDF" value={`1:${Math.round(pfReport.pdf_scale_denominator)}`} accent />
                       )}
                       {pfReport.detail_regions_excluded_count > 0 && (
                         <MetaPill
@@ -361,7 +381,7 @@ export function ImportCenterPanel({
                     )}
                   </div>
 
-                  {canUpload && ['DXF', 'DWG'].includes(pf.file_format) && (
+                  {canUpload && ['DXF', 'DWG', 'IFC', 'PDF'].includes(pf.file_format) && (
                     <button
                       onClick={() => handleReprocess(pf)}
                       disabled={uploading}

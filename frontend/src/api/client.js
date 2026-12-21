@@ -115,6 +115,18 @@ export const api = {
 
   // Workspace, Elements & Audit
   getRevisionWorkspace: (revisionId) => request(`/revisions/${revisionId}/workspace`),
+  getVerticalContinuity: (revisionId) => request(`/revisions/${revisionId}/vertical-continuity`),
+  applyVerticalDeltaZ: (revisionId) =>
+    request(`/revisions/${revisionId}/vertical-continuity/apply-heights`, { method: 'POST' }),
+  compareRevisions: (projectId, baseRevId, targetRevId) =>
+    request(
+      `/projects/${projectId}/revisions/compare?base_revision_id=${encodeURIComponent(baseRevId)}&target_revision_id=${encodeURIComponent(targetRevId)}`
+    ),
+  exportRevisionDiffExcel: (projectId, baseRevId, targetRevId) =>
+    request(
+      `/projects/${projectId}/revisions/compare/excel?base_revision_id=${encodeURIComponent(baseRevId)}&target_revision_id=${encodeURIComponent(targetRevId)}`,
+      { method: 'POST' }
+    ),
   getElementDetail: (elementId) => request(`/elements/${elementId}`),
   updateElement: (elementId, payload) =>
     request(`/elements/${elementId}`, { method: 'PATCH', body: JSON.stringify(payload) }),

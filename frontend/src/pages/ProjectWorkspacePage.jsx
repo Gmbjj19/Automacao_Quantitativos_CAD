@@ -8,6 +8,7 @@ import {
   Cuboid,
   Download,
   FileSpreadsheet,
+  FileText,
   GitCompareArrows,
   Layers,
   Plus,
@@ -54,6 +55,7 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
   const [editingElement, setEditingElement] = useState(null);
   const [validatingId, setValidatingId] = useState(null);
   const [exporting, setExporting] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -185,6 +187,31 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
     }
   };
 
+  const handleExportPdf = async () => {
+    setExportingPdf(true);
+    setError('');
+    setNotice('');
+    try {
+      const art = await api.exportRevisionPdf(revisionId);
+      const blob = await api.downloadExportBlob(art.id);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = art.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice(
+        `Relatório PDF Técnico '${art.filename}' gerado com mini-planta vetorial (SHA-256: ${art.sha256_hash.slice(0, 12)}…) e baixado.`
+      );
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
   if (!workspace) {
     return (
       <div className="space-y-5 animate-pulse">
@@ -294,18 +321,32 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
             )}
 
             {canExport && (
-              <button
-                onClick={handleExportExcel}
-                disabled={exporting}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:opacity-50 text-white text-xs font-semibold shadow-card transition-all active:scale-[0.99]"
-              >
-                {exporting ? (
-                  <Download className="h-3.5 w-3.5 animate-bounce" />
-                ) : (
-                  <FileSpreadsheet className="h-4 w-4" />
-                )}
-                {exporting ? 'Gerando Excel...' : 'Exportar Excel Enterprise'}
-              </button>
+              <>
+                <button
+                  onClick={handleExportExcel}
+                  disabled={exporting}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:opacity-50 text-white text-xs font-semibold shadow-card transition-all active:scale-[0.99]"
+                >
+                  {exporting ? (
+                    <Download className="h-3.5 w-3.5 animate-bounce" />
+                  ) : (
+                    <FileSpreadsheet className="h-4 w-4" />
+                  )}
+                  {exporting ? 'Gerando Excel...' : 'Exportar Excel'}
+                </button>
+                <button
+                  onClick={handleExportPdf}
+                  disabled={exportingPdf}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-gradient-to-b from-techblue-500 to-techblue-600 hover:from-techblue-400 hover:to-techblue-500 disabled:opacity-50 text-white text-xs font-semibold shadow-card transition-all active:scale-[0.99]"
+                >
+                  {exportingPdf ? (
+                    <Download className="h-3.5 w-3.5 animate-bounce" />
+                  ) : (
+                    <FileText className="h-4 w-4" />
+                  )}
+                  {exportingPdf ? 'Gerando PDF...' : 'Relatório PDF'}
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -561,9 +602,12 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
 
       {activeTab === 'audit' && (
         <AuditPendenciesPanel
+          revisionId={revisionId}
           findings={workspace.audit_findings}
           canResolve={canResolve}
+          canEdit={canEdit}
           onResolveFinding={handleResolveFinding}
+          onProposalAccepted={loadWorkspace}
           onJumpToElement={(elId) => {
             const target = workspace.elements.find((e) => e.id === elId);
             if (target?.origin?.source_file_id) setSelectedFileId(target.origin.source_file_id);

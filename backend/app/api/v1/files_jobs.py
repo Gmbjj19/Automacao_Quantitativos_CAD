@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import TenantContext, require_permission
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.engine.ai_disambiguator import compute_raster_calibration, inspect_raster_file
 from app.models.ingestion import ProcessingJob, ProjectFile
 from app.models.project import Floor, ProjectRevision
 from app.services.audit_log_service import record_operation_audit
@@ -181,12 +183,21 @@ async def upload_project_file(
         db.add(job)
         db.flush()
     else:
+        raster_meta: dict = {}
+        try:
+            raster_path = storage.get_file_path(ctx.company_id, storage_key)
+            raster_meta = inspect_raster_file(raster_path)
+        except Exception:
+            raster_meta = {"calibrated": False}
         roadmap_note = (
-            f"Arquivo raster {file_format} versionado e armazenado com SHA-256. Extração assistida por IA/OCR prevista na Sprint E5."
+            f"Imagem raster {file_format} ({raster_meta.get('width_px', '?')}×{raster_meta.get('height_px', '?')} px) "
+            f"armazenada com SHA-256. Aguarda calibração de escala (2 pontos) pelo engenheiro antes de qualquer medição."
         )
         pf.preflight_report = {
             "format_detected": file_format,
-            "pipeline_status": "STORED_AWAITING_NEXT_STAGE",
+            "reader_mode": "RASTER_IMAGE_UNSCALED",
+            "pipeline_status": "AWAITING_SCALE_CALIBRATION",
+            "raster_info": raster_meta,
             "message": roadmap_note,
         }
         job = ProcessingJob(
@@ -197,8 +208,8 @@ async def upload_project_file(
             job_type=f"{file_format}_INGESTION",
             status="COMPLETED_WITH_WARNINGS",
             progress_pct=100,
-            current_stage="STORED_FOR_NEXT_STAGE",
-            result_summary={"message": roadmap_note},
+            current_stage="AWAITING_SCALE_CALIBRATION",
+            result_summary={"message": roadmap_note, "width_px": raster_meta.get("width_px"), "height_px": raster_meta.get("height_px")},
         )
         db.add(job)
         db.flush()
@@ -386,3 +397,55 @@ def get_viewer_geometry(
         "preflight_report": pf.preflight_report,
         "viewer_geometry": pf.viewer_geometry_json or {"bounds_m": {"min_x": 0, "min_y": 0, "max_x": 10, "max_y": 10}, "layers": [], "lines": [], "polylines": [], "circles": [], "texts": []},
     }
+
+
+class RasterCalibrationRequest(BaseModel):
+    p1_x: float
+    p1_y: float
+    p2_x: float
+    p2_y: float
+    real_distance_m: float = Field(gt=0.0)
+
+
+@router.post("/files/{file_id}/calibrate-raster")
+def calibrate_raster_file(
+    file_id: str,
+    payload: RasterCalibrationRequest,
+    ctx: TenantContext = Depends(require_permission("files:upload")),
+    db: Session = Depends(get_db),
+):
+    """Calibrate pixel-to-meter scale on a raster PNG/JPG/Scan PDF via 2 reference points."""
+    pf = (
+        db.query(ProjectFile)
+        .filter(ProjectFile.id == file_id, ProjectFile.company_id == ctx.company_id)
+        .first()
+    )
+    if not pf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo não encontrado.")
+    try:
+        cal = compute_raster_calibration(
+            (payload.p1_x, payload.p1_y),
+            (payload.p2_x, payload.p2_y),
+            payload.real_distance_m,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    report = dict(pf.preflight_report or {})
+    report["raster_calibration"] = cal
+    report["pipeline_status"] = "SCALE_CALIBRATED"
+    pf.preflight_report = report
+    pf.effective_unit = "m"
+    pf.detected_scale = cal["meters_per_pixel"]
+    record_operation_audit(
+        db,
+        action="RASTER_SCALE_CALIBRATED",
+        resource_type="project_file",
+        resource_id=pf.id,
+        company_id=ctx.company_id,
+        actor_user_id=ctx.user.id,
+        ip_address=ctx.ip_address,
+        details=cal,
+    )
+    db.commit()
+    return {"file_id": pf.id, "calibration": cal, "message": f"Escala calibrada: {cal['pixels_per_meter']:.2f} px/m."}

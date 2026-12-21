@@ -112,6 +112,8 @@ export const api = {
   reprocessFile: (fileId, formData) =>
     request(`/files/${fileId}/reprocess`, { method: 'POST', body: formData }),
   getViewerGeometry: (fileId) => request(`/files/${fileId}/viewer-geometry`),
+  calibrateRasterFile: (fileId, payload) =>
+    request(`/files/${fileId}/calibrate-raster`, { method: 'POST', body: JSON.stringify(payload) }),
 
   // Workspace, Elements & Audit
   getRevisionWorkspace: (revisionId) => request(`/revisions/${revisionId}/workspace`),
@@ -133,10 +135,15 @@ export const api = {
   validateElement: (elementId) => request(`/elements/${elementId}/validate`, { method: 'POST' }),
   resolveAuditFinding: (findingId, payload) =>
     request(`/audit-findings/${findingId}/resolve`, { method: 'POST', body: JSON.stringify(payload) }),
+  analyzePendingWithAI: (revisionId, limit = 12) =>
+    request(`/revisions/${revisionId}/ai-assist/analyze?limit=${limit}`, { method: 'POST' }),
+  acceptAIProposal: (elementId, payload) =>
+    request(`/elements/${elementId}/ai-assist/accept`, { method: 'POST', body: JSON.stringify(payload) }),
   listAuditLogs: (limit = 50) => request(`/audit-logs?limit=${limit}`),
 
   // Exports
   exportRevisionExcel: (revisionId) => request(`/revisions/${revisionId}/exports/excel`, { method: 'POST' }),
+  exportRevisionPdf: (revisionId) => request(`/revisions/${revisionId}/exports/pdf`, { method: 'POST' }),
   listRevisionExports: (revisionId) => request(`/revisions/${revisionId}/exports`),
   downloadExportBlob: async (exportId) => {
     const res = await request(`/exports/${exportId}/download`, { rawResponse: true });

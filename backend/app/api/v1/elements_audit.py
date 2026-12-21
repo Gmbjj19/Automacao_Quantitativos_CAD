@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
+import os
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import TenantContext, require_permission
 from app.core.database import get_db
+from app.engine.ai_disambiguator import ACTIONABLE_FINDING_CODES, analyze_pending_element
+from app.engine.ai_interface import assert_no_fabricated_dimensions
 from app.engine.math_engine import (
     calculate_beam_quantities,
     calculate_foundation_quantities,
@@ -962,3 +966,273 @@ def compare_project_revisions(
         [_flatten_element_for_engine(e) for e in base_els],
         [_flatten_element_for_engine(e) for e in target_els],
     )
+
+
+class AcceptAIProposalRequest(BaseModel):
+    finding_id: str | None = None
+    tag: str | None = None
+    width_m: float | None = None
+    length_m: float | None = None
+    height_m: float | None = None
+    diameter_m: float | None = None
+    thickness_m: float | None = None
+    provider: str | None = "CONTEXTUAL_EVIDENCE_ENGINE"
+    rationale: str | None = None
+
+
+@router.post("/revisions/{revision_id}/ai-assist/analyze")
+def analyze_revision_pending_with_ai(
+    revision_id: str,
+    limit: int = 12,
+    include_crops: bool = True,
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    db: Session = Depends(get_db),
+):
+    """Surgically analyze ONLY open pending/critical elements (read-only; never auto-modifies DB)."""
+    revision = (
+        db.query(ProjectRevision)
+        .filter(ProjectRevision.id == revision_id, ProjectRevision.company_id == ctx.company_id)
+        .first()
+    )
+    if not revision:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Revisão não encontrada.")
+
+    open_findings = (
+        db.query(AuditFinding)
+        .filter(
+            AuditFinding.revision_id == revision.id,
+            AuditFinding.company_id == ctx.company_id,
+            AuditFinding.status == "OPEN",
+            AuditFinding.element_id.isnot(None),
+        )
+        .order_by(AuditFinding.created_at.asc())
+        .all()
+    )
+    actionable = [f for f in open_findings if f.code in ACTIONABLE_FINDING_CODES][: min(limit, 30)]
+
+    all_elements = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.revision_id == revision.id, StructuralElement.company_id == ctx.company_id)
+        .all()
+    )
+    el_by_id = {e.id: e for e in all_elements}
+    flat_peers = [_flatten_element_for_engine(e) for e in all_elements if not e.is_excluded_from_totals]
+
+    files_map = {
+        pf.id: pf
+        for pf in db.query(ProjectFile)
+        .filter(ProjectFile.revision_id == revision.id, ProjectFile.company_id == ctx.company_id)
+        .all()
+    }
+
+    proposals: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for f in actionable:
+        el = el_by_id.get(f.element_id) if f.element_id else None
+        if not el:
+            continue
+        pair_key = (el.id, f.code)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+
+        pf = files_map.get(el.source_file_id) if el.source_file_id else None
+        vg = pf.viewer_geometry_json if pf else None
+        prop = analyze_pending_element(
+            target_element=_flatten_element_for_engine(el),
+            finding_id=f.id,
+            finding_code=f.code,
+            viewer_geometry=vg,
+            peer_elements=flat_peers,
+            include_crop_png=include_crops,
+        )
+        proposals.append(
+            {
+                "element_id": prop.element_id,
+                "element_tag": prop.element_tag,
+                "element_type": prop.element_type,
+                "finding_id": prop.finding_id,
+                "finding_code": prop.finding_code,
+                "finding_severity": f.severity,
+                "finding_title": f.title,
+                "status": prop.status,
+                "provider": prop.provider,
+                "proposed_fields": prop.proposed_fields,
+                "confidence": prop.confidence,
+                "rationale": prop.rationale,
+                "evidence_texts": prop.evidence_texts,
+                "crop_png_base64": prop.crop_png_base64,
+                "requires_human_validation": prop.requires_human_validation,
+            }
+        )
+
+    ready_count = sum(1 for p in proposals if p["status"] == "PROPOSAL_READY")
+    return {
+        "revision_id": revision.id,
+        "gemini_vision_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "analyzed_count": len(proposals),
+        "proposals_ready_count": ready_count,
+        "insufficient_evidence_count": len(proposals) - ready_count,
+        "proposals": proposals,
+    }
+
+
+@router.post("/elements/{element_id}/ai-assist/accept")
+def accept_ai_assist_proposal(
+    element_id: str,
+    payload: AcceptAIProposalRequest,
+    ctx: TenantContext = Depends(require_permission("elements:write")),
+    db: Session = Depends(get_db),
+):
+    """Apply engineer-confirmed AI proposal through the deterministic Math Engine with full audit trail."""
+    el = (
+        db.query(StructuralElement)
+        .filter(StructuralElement.id == element_id, StructuralElement.company_id == ctx.company_id)
+        .first()
+    )
+    if not el:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Elemento estrutural não encontrado.")
+
+    proposed_dict = payload.model_dump(exclude_none=True)
+    assert_no_fabricated_dimensions(proposed_dict)
+
+    applied_fields: dict = {}
+    if payload.tag is not None:
+        el.tag = payload.tag.strip().upper()
+        applied_fields["tag"] = el.tag
+    if payload.width_m is not None:
+        el.width_m = payload.width_m
+        applied_fields["width_m"] = payload.width_m
+    if payload.length_m is not None:
+        el.length_m = payload.length_m
+        applied_fields["length_m"] = payload.length_m
+    if payload.height_m is not None:
+        el.height_m = payload.height_m
+        applied_fields["height_m"] = payload.height_m
+    if payload.diameter_m is not None:
+        el.diameter_m = payload.diameter_m
+        applied_fields["diameter_m"] = payload.diameter_m
+    if payload.thickness_m is not None:
+        el.thickness_m = payload.thickness_m
+        applied_fields["thickness_m"] = payload.thickness_m
+
+    if not applied_fields:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nenhum campo proposto para aplicação.")
+
+    revision = db.get(ProjectRevision, el.revision_id)
+    criteria = dict(revision.measurement_criteria_snapshot or {}) if revision else {}
+    origin_str = f"{el.source_file.original_filename if el.source_file else 'CAD'} | Aceite Assistente IA"
+    override_note = f"Proposta assistida ({payload.provider}) confirmada pelo engenheiro: {payload.rationale or applied_fields}"
+
+    vol, form, mems = None, None, []
+    if el.element_type == "PILLAR":
+        if el.subtype == "CIRCULAR" and el.diameter_m:
+            el.section_area_m2 = round(math.pi * (el.diameter_m ** 2) / 4.0, 6)
+            el.perimeter_m = round(math.pi * el.diameter_m, 4)
+        elif el.width_m and el.length_m:
+            el.section_area_m2 = round(el.width_m * el.length_m, 6)
+            el.perimeter_m = round(2.0 * (el.width_m + el.length_m), 4)
+        vol, form, mems = calculate_pillar_quantities(
+            subtype=el.subtype,
+            width_m=el.width_m,
+            length_m=el.length_m,
+            diameter_m=el.diameter_m,
+            section_area_m2=el.section_area_m2,
+            perimeter_m=el.perimeter_m,
+            height_m=el.height_m,
+            criteria=criteria,
+            source_origin=origin_str,
+        )
+    elif el.element_type == "BEAM":
+        vol, form, mems = calculate_beam_quantities(
+            width_m=el.width_m,
+            height_m=el.height_m,
+            length_m=el.length_m,
+            subtype=el.subtype,
+            criteria=criteria,
+            source_origin=origin_str,
+        )
+    elif el.element_type == "SLAB":
+        vol, form, mems = calculate_slab_quantities(
+            gross_area_m2=el.section_area_m2,
+            thickness_m=el.thickness_m,
+            subtype=el.subtype,
+            perimeter_m=el.perimeter_m,
+            criteria=criteria,
+            source_origin=origin_str,
+        )
+    elif el.element_type == "RAMP":
+        slope = (el.raw_metadata_json or {}).get("slope_pct")
+        vol, form, mems = calculate_ramp_quantities(
+            projected_area_m2=el.section_area_m2,
+            thickness_m=el.thickness_m,
+            slope_pct=slope,
+            perimeter_m=el.perimeter_m,
+            criteria=criteria,
+            source_origin=origin_str,
+        )
+    elif el.element_type == "FOUNDATION":
+        vol, form, mems = calculate_foundation_quantities(
+            subtype=el.subtype,
+            length_m=el.length_m,
+            width_m=el.width_m,
+            height_m=el.height_m,
+            diameter_m=el.diameter_m,
+            criteria=criteria,
+            source_origin=origin_str,
+        )
+
+    if mems:
+        el.concrete_volume_m3 = vol
+        el.formwork_area_m2 = form
+        db.query(CalculationMemory).filter(
+            CalculationMemory.element_id == el.id,
+            CalculationMemory.metric_type.in_(["CONCRETE_VOLUME", "FORMWORK_AREA"]),
+        ).delete(synchronize_session=False)
+        for m in mems:
+            db.add(
+                CalculationMemory(
+                    company_id=ctx.company_id,
+                    element_id=el.id,
+                    metric_type=m.metric_type,
+                    inputs_json=m.inputs,
+                    formula_expression=m.formula_expression,
+                    raw_result=m.raw_result,
+                    final_result=m.final_result,
+                    unit=m.unit,
+                    source_origin=m.source_origin,
+                    algorithm_version=m.algorithm_version,
+                    validation_status="PENDING_VALIDATION",
+                    is_manual_override=True,
+                    override_reason=override_note,
+                )
+            )
+
+    # Resolve linked finding (or matching finding code on this element)
+    if payload.finding_id:
+        f_obj = (
+            db.query(AuditFinding)
+            .filter(AuditFinding.id == payload.finding_id, AuditFinding.company_id == ctx.company_id)
+            .first()
+        )
+        if f_obj and f_obj.status == "OPEN":
+            f_obj.status = "RESOLVED"
+            f_obj.resolution_note = override_note
+            f_obj.resolved_by = ctx.user.id
+            f_obj.resolved_at = datetime.now(timezone.utc)
+
+    db.flush()
+    _refresh_element_validation_lock(db, el)
+    record_operation_audit(
+        db,
+        action="AI_ASSIST_PROPOSAL_ACCEPTED",
+        resource_type="structural_element",
+        resource_id=el.id,
+        company_id=ctx.company_id,
+        actor_user_id=ctx.user.id,
+        ip_address=ctx.ip_address,
+        details={"applied_fields": applied_fields, "finding_id": payload.finding_id, "provider": payload.provider},
+    )
+    db.commit()
+    db.refresh(el)
+    return _serialize_element(el)

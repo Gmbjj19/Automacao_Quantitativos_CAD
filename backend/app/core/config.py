@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AI Structural Quantity Intelligence"
-    app_version: str = "1.0.0-mvp"
+    app_version: str = "2.5.0-enterprise"
     app_env: str = "development"
     api_prefix: str = "/api/v1"
 
@@ -41,8 +41,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5174,http://localhost:5173,http://127.0.0.1:5174,http://127.0.0.1:5173"
 
     # Engineering Engine Metadata
-    algorithm_version: str = "math-engine-1.0.0"
-    dxf_parser_version: str = "dxf-engine-1.0.0"
+    algorithm_version: str = "math-engine-2.0.0"
+    dxf_parser_version: str = "dxf-engine-2.5.0"
 
     @property
     def cors_origin_list(self) -> List[str]:

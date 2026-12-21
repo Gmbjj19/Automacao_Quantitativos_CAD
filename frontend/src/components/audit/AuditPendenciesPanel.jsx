@@ -7,7 +7,9 @@ import {
   Eye,
   Info,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
+import { api } from '../../api/client';
 import { StatusBadge } from '../common/StatusBadge';
 
 const SEVERITY_CARDS = [
@@ -60,12 +62,64 @@ const STRIPE_COLOR = {
   INFO: 'border-l-slate-500',
 };
 
-export function AuditPendenciesPanel({ findings, onJumpToElement, onResolveFinding, canResolve }) {
+export function AuditPendenciesPanel({
+  revisionId,
+  findings,
+  onJumpToElement,
+  onResolveFinding,
+  onProposalAccepted,
+  canResolve,
+  canEdit,
+}) {
   const [severityFilter, setSeverityFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('OPEN');
   const [resolvingId, setResolvingId] = useState(null);
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
+  const [aiResult, setAiResult] = useState(null);
+  const [analyzingAi, setAnalyzingAi] = useState(false);
+  const [acceptingId, setAcceptingId] = useState(null);
+  const [aiNotice, setAiNotice] = useState('');
+
+  const handleRunAiAssist = async () => {
+    if (!revisionId) return;
+    setAnalyzingAi(true);
+    setError('');
+    setAiNotice('');
+    try {
+      const res = await api.analyzePendingWithAI(revisionId, 12);
+      setAiResult(res);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setAnalyzingAi(false);
+    }
+  };
+
+  const handleAcceptProposal = async (prop) => {
+    setAcceptingId(prop.element_id);
+    setError('');
+    setAiNotice('');
+    try {
+      await api.acceptAIProposal(prop.element_id, {
+        finding_id: prop.finding_id,
+        ...prop.proposed_fields,
+        provider: prop.provider,
+        rationale: prop.rationale,
+      });
+      setAiNotice(`Proposta confirmada para ${prop.element_tag || prop.element_id.slice(0, 8)} e recalculada pelo Motor Matemático.`);
+      setAiResult((prev) =>
+        prev
+          ? { ...prev, proposals: prev.proposals.filter((p) => !(p.element_id === prop.element_id && p.finding_code === prop.finding_code)) }
+          : null
+      );
+      if (onProposalAccepted) await onProposalAccepted();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setAcceptingId(null);
+    }
+  };
 
   const countsBySeverity = useMemo(() => {
     const c = { CRITICAL: 0, WARNING: 0, PENDING_VALIDATION: 0, INFO: 0 };
@@ -156,17 +210,132 @@ export function AuditPendenciesPanel({ findings, onJumpToElement, onResolveFindi
           ))}
         </div>
 
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="sqi-input w-auto py-1.5 text-xs text-silver-200"
-        >
-          <option value="OPEN">Abertas</option>
-          <option value="RESOLVED">Resolvidas</option>
-          <option value="ACKNOWLEDGED">Reconhecidas</option>
-          <option value="ALL">Todos os Status</option>
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          {revisionId && (
+            <button
+              onClick={handleRunAiAssist}
+              disabled={analyzingAi}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${analyzingAi ? 'animate-spin' : ''}`} />
+              {analyzingAi ? 'Inspecionando Recortes...' : 'Assistente IA Cirúrgico'}
+            </button>
+          )}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="sqi-input w-auto py-1.5 text-xs text-silver-200"
+          >
+            <option value="OPEN">Abertas</option>
+            <option value="RESOLVED">Resolvidas</option>
+            <option value="ACKNOWLEDGED">Reconhecidas</option>
+            <option value="ALL">Todos os Status</option>
+          </select>
+        </div>
       </div>
+
+      {/* Surgical AI Disambiguation Panel (Strict Human-in-the-Loop Governance) */}
+      {aiNotice && (
+        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-200 flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+          {aiNotice}
+        </div>
+      )}
+      {aiResult && (
+        <div className="sqi-card p-5 border-indigo-400/35 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="h-8 w-8 rounded-xl bg-indigo-500/20 border border-indigo-400/35 text-indigo-300 flex items-center justify-center">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="text-xs font-display font-bold text-white">
+                  Revisão Cirúrgica Assistida ({aiResult.analyzed_count} analisada(s) • {aiResult.proposals_ready_count} proposta(s) com evidência literal)
+                </div>
+                <div className="text-[11px] text-silver-400">
+                  Governança estrita: a IA nunca altera quantitativos sozinha. Revise o recorte 512×512 e confirme para recalcular no Motor Matemático.
+                  {aiResult.gemini_vision_configured ? ' (Gemini Vision ativo)' : ' (Motor Contextual CAD local)'}
+                </div>
+              </div>
+            </div>
+            <button onClick={() => setAiResult(null)} className="sqi-btn-ghost text-[11px] py-1 px-2.5">
+              Fechar Painel
+            </button>
+          </div>
+
+          {aiResult.proposals.length === 0 ? (
+            <div className="text-xs text-silver-400 bg-graphite-950/70 rounded-xl p-4 border border-white/[0.06]">
+              Nenhuma pendência acionável aberta para análise assistida nesta revisão.
+            </div>
+          ) : (
+            <div className="grid md:grid-cols-2 gap-3.5">
+              {aiResult.proposals.map((prop, idx) => (
+                <div
+                  key={`${prop.element_id}-${prop.finding_code}-${idx}`}
+                  className="rounded-xl bg-graphite-950/85 border border-white/[0.08] p-3.5 flex gap-3.5"
+                >
+                  {prop.crop_png_base64 && (
+                    <img
+                      src={`data:image/png;base64,${prop.crop_png_base64}`}
+                      alt={`Recorte ${prop.element_tag || 'elemento'}`}
+                      className="w-28 h-28 rounded-lg border border-white/[0.12] object-cover shrink-0 bg-graphite-900"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-white">
+                        {prop.element_tag || 'SEM_TAG'}
+                      </span>
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-silver-300">
+                        {prop.finding_code}
+                      </span>
+                      {prop.status === 'PROPOSAL_READY' ? (
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          {Math.round(prop.confidence * 100)}% conf.
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          Requer entrada manual
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-silver-300 leading-relaxed">{prop.rationale}</p>
+                    {Object.keys(prop.proposed_fields || {}).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                        {Object.entries(prop.proposed_fields).map(([k, v]) => (
+                          <span key={k} className="px-2 py-0.5 rounded bg-techblue-500/15 text-techblue-200 border border-techblue-400/30">
+                            {k}: <strong>{String(v)}</strong>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {prop.status === 'PROPOSAL_READY' && canEdit && (
+                        <button
+                          onClick={() => handleAcceptProposal(prop)}
+                          disabled={acceptingId === prop.element_id}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          {acceptingId === prop.element_id ? 'Recalculando...' : 'Aceitar & Recalcular'}
+                        </button>
+                      )}
+                      {onJumpToElement && (
+                        <button
+                          onClick={() => onJumpToElement(prop.element_id)}
+                          className="sqi-btn-ghost text-[11px] py-1 px-2"
+                        >
+                          <Eye className="h-3 w-3" /> Ver Prancha
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Findings List */}
       {filtered.length === 0 ? (

@@ -139,6 +139,9 @@ export function QuantitiesTable({
       } else if (sortBy === 'formwork') {
         va = a.quantities.formwork_area_m2 || 0;
         vb = b.quantities.formwork_area_m2 || 0;
+      } else if (sortBy === 'confidence') {
+        va = a.confidence_score ?? 1.0;
+        vb = b.confidence_score ?? 1.0;
       } else {
         va = `${a.element_type}_${a.tag || 'ZZZ'}`;
         vb = `${b.element_type}_${b.tag || 'ZZZ'}`;
@@ -265,6 +268,28 @@ export function QuantitiesTable({
           <option value="PENDING_VALIDATION">Pendente Validação</option>
           <option value="CRITICAL_BLOCKED">Crítico Bloqueado</option>
         </select>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (sortBy === 'confidence' && sortDir === 'asc') {
+              setSortBy('tag');
+              setSortDir('asc');
+            } else {
+              setSortBy('confidence');
+              setSortDir('asc');
+            }
+          }}
+          className={`px-3 py-2 rounded-xl text-xs font-medium border transition-colors inline-flex items-center gap-1.5 ${
+            sortBy === 'confidence'
+              ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+              : 'bg-white/[0.03] border-white/[0.08] text-silver-300 hover:text-white hover:bg-white/[0.06]'
+          }`}
+          title="Ordena os elementos com menor confiança do motor no topo para auditoria rápida"
+        >
+          <ArrowUpDown className="h-3.5 w-3.5" />
+          Menor Confiança
+        </button>
 
         {hasActiveFilter && (
           <button onClick={resetFilters} className="sqi-btn-ghost text-xs py-2 text-techblue-300">

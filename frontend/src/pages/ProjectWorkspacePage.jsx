@@ -75,9 +75,9 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
       setWorkspace(ws);
 
       const cadFiles = (ws.files || []).filter((f) => ['DXF', 'DWG', 'IFC', 'PDF'].includes(f.file_format));
-      if (cadFiles.length > 0 && (!selectedFileId || !cadFiles.some((f) => f.id === selectedFileId))) {
-        setSelectedFileId(cadFiles[0].id);
-      } else if (cadFiles.length === 0) {
+      if (cadFiles.length > 0) {
+        setSelectedFileId((prev) => (prev && cadFiles.some((f) => f.id === prev) ? prev : cadFiles[0].id));
+      } else {
         setSelectedFileId(null);
         setViewerData(null);
         setActiveTab('import');
@@ -85,7 +85,7 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
     } catch (err) {
       setError(err.message);
     }
-  }, [projectId, revisionId, selectedFileId]);
+  }, [projectId, revisionId]);
 
   useEffect(() => {
     loadWorkspace();
@@ -216,7 +216,12 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
     return (
       <div className="space-y-5 animate-pulse">
         {error ? (
-          <div className="sqi-card p-5 border-rose-500/30 bg-rose-500/10 text-sm text-rose-200">{error}</div>
+          <div className="sqi-card p-5 border-rose-500/30 bg-rose-500/10 text-sm text-rose-200 flex items-center justify-between gap-4">
+            <span>{error}</span>
+            <button onClick={loadWorkspace} className="sqi-btn-primary text-xs py-1.5 px-3 shrink-0">
+              Tentar Novamente
+            </button>
+          </div>
         ) : (
           <>
             <div className="sqi-card h-24 bg-graphite-900/70" />

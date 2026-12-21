@@ -8,7 +8,7 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from app.api.deps import TenantContext, require_permission
 from app.core.database import get_db
@@ -52,16 +52,30 @@ def _serialize_memory(m: CalculationMemory) -> dict:
     }
 
 
-def _serialize_element(el: StructuralElement, findings_for_el: list[AuditFinding] | None = None) -> dict:
+def _serialize_element(
+    el: StructuralElement,
+    findings_for_el: list[AuditFinding] | None = None,
+    *,
+    floor_name_map: dict[str, str] | None = None,
+    file_name_map: dict[str, str] | None = None,
+) -> dict:
     f_list = findings_for_el if findings_for_el is not None else list(el.audit_findings or [])
     open_critical = sum(1 for f in f_list if f.status == "OPEN" and f.severity == "CRITICAL")
+    floor_name = (
+        floor_name_map.get(el.floor_id) if (floor_name_map is not None and el.floor_id) else (el.floor.name if el.floor else None)
+    )
+    source_filename = (
+        file_name_map.get(el.source_file_id)
+        if (file_name_map is not None and el.source_file_id)
+        else (el.source_file.original_filename if el.source_file else None)
+    )
     return {
         "id": el.id,
         "revision_id": el.revision_id,
         "floor_id": el.floor_id,
-        "floor_name": el.floor.name if el.floor else None,
+        "floor_name": floor_name,
         "source_file_id": el.source_file_id,
-        "source_filename": el.source_file.original_filename if el.source_file else None,
+        "source_filename": source_filename,
         "element_type": el.element_type,
         "subtype": el.subtype,
         "tag": el.tag,
@@ -91,7 +105,7 @@ def _serialize_element(el: StructuralElement, findings_for_el: list[AuditFinding
         "open_critical_findings": open_critical,
         "origin": {
             "source_file_id": el.source_file_id,
-            "source_filename": el.source_file.original_filename if el.source_file else None,
+            "source_filename": source_filename,
             "source_layer": el.source_layer,
             "source_handle": el.source_handle,
         },
@@ -101,12 +115,17 @@ def _serialize_element(el: StructuralElement, findings_for_el: list[AuditFinding
     }
 
 
-def _serialize_finding(f: AuditFinding) -> dict:
+def _serialize_finding(f: AuditFinding, el_tag_map: dict[str, str | None] | None = None) -> dict:
+    el_tag = (
+        el_tag_map.get(f.element_id)
+        if (el_tag_map is not None and f.element_id)
+        else (f.element.tag if f.element else None)
+    )
     return {
         "id": f.id,
         "revision_id": f.revision_id,
         "element_id": f.element_id,
-        "element_tag": f.element.tag if f.element else None,
+        "element_tag": el_tag,
         "file_id": f.file_id,
         "code": f.code,
         "severity": f.severity,
@@ -159,6 +178,7 @@ def get_revision_workspace(
 
     files = (
         db.query(ProjectFile)
+        .options(defer(ProjectFile.viewer_geometry_json), joinedload(ProjectFile.floor))
         .filter(ProjectFile.revision_id == revision.id, ProjectFile.company_id == ctx.company_id)
         .order_by(ProjectFile.created_at.desc())
         .all()
@@ -172,6 +192,7 @@ def get_revision_workspace(
     )
     elements = (
         db.query(StructuralElement)
+        .options(selectinload(StructuralElement.calculation_memories))
         .filter(StructuralElement.revision_id == revision.id, StructuralElement.company_id == ctx.company_id)
         .order_by(StructuralElement.tag.asc())
         .all()
@@ -182,6 +203,10 @@ def get_revision_workspace(
         .order_by(AuditFinding.created_at.desc())
         .all()
     )
+
+    floor_name_map = {fl.id: fl.name for fl in (project.floors if project else [])}
+    file_name_map = {pf.id: pf.original_filename for pf in files}
+    el_tag_map = {e.id: e.tag for e in elements}
 
     findings_by_el: dict[str, list[AuditFinding]] = {}
     for f in findings:
@@ -197,7 +222,7 @@ def get_revision_workspace(
     by_floor: dict[str, dict] = {}
     by_type: dict[str, dict] = {}
     for e in active_els:
-        fname = e.floor.name if e.floor else "Sem pavimento"
+        fname = floor_name_map.get(e.floor_id, "Sem pavimento") if e.floor_id else "Sem pavimento"
         bucket = by_floor.setdefault(
             fname,
             {"floor_name": fname, "elements_count": 0, "concrete_m3": 0.0, "formwork_m2": 0.0, "steel_kg": 0.0},
@@ -295,8 +320,16 @@ def get_revision_workspace(
             }
             for j in jobs
         ],
-        "elements": [_serialize_element(e, findings_by_el.get(e.id, [])) for e in elements],
-        "audit_findings": [_serialize_finding(f) for f in findings],
+        "elements": [
+            _serialize_element(
+                e,
+                findings_by_el.get(e.id, []),
+                floor_name_map=floor_name_map,
+                file_name_map=file_name_map,
+            )
+            for e in elements
+        ],
+        "audit_findings": [_serialize_finding(f, el_tag_map) for f in findings],
     }
 
 

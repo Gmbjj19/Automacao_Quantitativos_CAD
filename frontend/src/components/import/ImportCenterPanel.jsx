@@ -310,8 +310,15 @@ export function ImportCenterPanel({
                       <MetaPill label="Formato" value={pf.file_format} />
                       <MetaPill label="Unidade" value={pf.effective_unit || pf.detected_unit || '-'} />
                       <MetaPill label="Escala" value={pf.detected_scale || 1} />
-                      {pfReport.cad_convention && (
-                        <MetaPill label="Padrão CAD" value={pfReport.cad_convention} accent />
+                      {(pfReport.cad_profile || pfReport.cad_convention) && (
+                        <MetaPill
+                          label="Perfil CAD"
+                          value={pfReport.cad_profile || pfReport.cad_convention}
+                          accent
+                        />
+                      )}
+                      {pfReport.custom_layer_mapping_active && (
+                        <MetaPill label="Template" value="Layers da Organização" accent />
                       )}
                       {pfReport.reader_mode && (
                         <MetaPill

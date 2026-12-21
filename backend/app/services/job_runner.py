@@ -24,13 +24,20 @@ from app.engine.auditor import run_technical_audit
 from app.engine.beam_recognizer import recognize_beams
 from app.engine.dwg_converter import convert_dwg_to_dxf
 from app.engine.dxf_parser import parse_dxf_file
+from app.engine.foundation_recognizer import recognize_foundations
 from app.engine.math_engine import (
+    ALGORITHM_VERSION,
+    CalculationMemoryRecord,
     calculate_beam_quantities,
+    calculate_foundation_quantities,
     calculate_pillar_quantities,
     calculate_ramp_quantities,
     calculate_slab_quantities,
+    calculate_steel_detailed,
+    calculate_steel_estimated,
 )
 from app.engine.pillar_recognizer import recognize_pillars
+from app.engine.rebar_schedule_extractor import extract_rebar_from_dxf
 from app.engine.slab_recognizer import recognize_slabs_and_ramps
 from app.models.governance import AuditFinding
 from app.models.ingestion import ProcessingJob, ProjectFile
@@ -203,11 +210,12 @@ def execute_dxf_pipeline_job(
                 set_running=True,
             )
 
-        # Stage 1: Heavy CPU — DXF Parse & Pre-Flight
+        # Stage 1: Heavy CPU — DXF Parse & Pre-Flight (with Company Custom Layer Template!)
         parse_result = parse_dxf_file(
             parse_target_path,
             unit_override=unit_override,
             scale_override=scale_override,
+            custom_layer_mapping=ctx["criteria"].get("cad_layer_mapping"),
         )
         if dwg_meta:
             parse_result.preflight["dwg_conversion"] = dwg_meta
@@ -217,14 +225,14 @@ def execute_dxf_pipeline_job(
             "RECOGNIZING_STRUCTURAL_ELEMENTS",
             45,
             (
-                f"Pré-voo concluído ({parse_result.preflight.get('cad_convention')}): "
+                f"Pré-voo concluído ({parse_result.preflight.get('cad_profile')} / {parse_result.preflight.get('reader_mode')}): "
                 f"unidade='{parse_result.unit_resolution.effective_unit}', "
                 f"{len(parse_result.polygons)} polígonos, {len(parse_result.beam_segments)} segs viga."
             ),
             db_session=db_session,
         )
 
-        # Stage 2: Heavy CPU — Recognize Pillars, Slabs & Ramps, and Beams
+        # Stage 2: Heavy CPU — Recognize Pillars, Slabs & Ramps, Beams, Foundations & Rebar (NBR 7480)
         pillars = recognize_pillars(
             parse_result,
             default_height_m=ctx["effective_height"],
@@ -243,6 +251,37 @@ def execute_dxf_pipeline_job(
             slabs_ramps,
             level_start_m=ctx["level_start_m"],
         )
+        foundations = recognize_foundations(
+            parse_result,
+            pillars,
+            level_start_m=ctx["level_start_m"],
+        )
+
+        # Build element centroid anchors so inline rebar callouts attach to their owning element
+        element_anchors: list[tuple[str, tuple[float, float]]] = []
+        for p in pillars:
+            if p.tag and p.geometry_json.get("centroid"):
+                c = p.geometry_json["centroid"]
+                element_anchors.append((p.tag, (c[0], c[1])))
+        for b in beams:
+            if b.tag and b.geometry_json.get("centroid"):
+                c = b.geometry_json["centroid"]
+                element_anchors.append((b.tag, (c[0], c[1])))
+        for sr in slabs_ramps:
+            if sr.tag and sr.geometry_json.get("centroid"):
+                c = sr.geometry_json["centroid"]
+                element_anchors.append((sr.tag, (c[0], c[1])))
+        for fn in foundations:
+            if fn.tag and fn.geometry_json.get("centroid"):
+                c = fn.geometry_json["centroid"]
+                element_anchors.append((fn.tag, (c[0], c[1])))
+
+        rebar_result = extract_rebar_from_dxf(parse_result, element_anchors=element_anchors)
+        rebar_by_tag = {
+            rc.element_tag: rc
+            for rc in rebar_result.element_callouts
+            if rc.element_tag is not None
+        }
 
         slabs_count = sum(1 for x in slabs_ramps if x.element_type == "SLAB")
         ramps_count = sum(1 for x in slabs_ramps if x.element_type == "RAMP")
@@ -253,7 +292,9 @@ def execute_dxf_pipeline_job(
             75,
             (
                 f"Reconhecimento concluído: {len(pillars)} pilares, {len(beams)} vigas, "
-                f"{slabs_count} lajes, {ramps_count} rampas. Executando auditoria e motor matemático..."
+                f"{slabs_count} lajes, {ramps_count} rampas, {len(foundations)} fundações"
+                f"{f', {rebar_result.total_schedule_weight_kg + rebar_result.total_callouts_weight_kg:.1f} kg aço detalhado' if rebar_result.has_detailed_steel else ''}. "
+                f"Executando auditoria e motor matemático..."
             ),
             db_session=db_session,
         )
@@ -264,6 +305,8 @@ def execute_dxf_pipeline_job(
             pillars=pillars,
             beams=beams,
             slabs_ramps=slabs_ramps,
+            foundations=foundations,
+            rebar_result=rebar_result,
             criteria=ctx["criteria"],
         )
 
@@ -271,7 +314,49 @@ def execute_dxf_pipeline_job(
         computed_elements: list[tuple[str, dict[str, Any], list[Any]]] = []
         total_concrete = 0.0
         total_formwork = 0.0
-        counts_by_type = {"PILLAR": 0, "BEAM": 0, "SLAB": 0, "RAMP": 0}
+        total_steel = 0.0
+        counts_by_type = {"PILLAR": 0, "BEAM": 0, "SLAB": 0, "RAMP": 0, "FOUNDATION": 0, "SPECIAL": 0}
+        est_enabled = bool(ctx["criteria"].get("steel_estimation_enabled", False))
+        rate_map = {
+            "PILLAR": float(ctx["criteria"].get("steel_rate_pillar_kg_m3", 115.0)),
+            "BEAM": float(ctx["criteria"].get("steel_rate_beam_kg_m3", 95.0)),
+            "SLAB": float(ctx["criteria"].get("steel_rate_slab_kg_m3", 75.0)),
+            "RAMP": float(ctx["criteria"].get("steel_rate_slab_kg_m3", 75.0)),
+            "FOUNDATION": float(ctx["criteria"].get("steel_rate_foundation_kg_m3", 70.0)),
+        }
+
+        def _attach_steel(
+            tag_val: str | None,
+            etype: str,
+            vol_m3: float | None,
+            origin_str: str,
+            el_status: str,
+            memories_list: list[Any],
+        ) -> tuple[float, str]:
+            # Priority 1: Detailed rebar callout extracted from DXF (NBR 7480)
+            if tag_val and tag_val in rebar_by_tag:
+                rc = rebar_by_tag.pop(tag_val)
+                kg, s_mem = calculate_steel_detailed(
+                    items=rc.items,
+                    source_origin=f"{origin_str} (REBAR_CALLOUT)",
+                    criteria=ctx["criteria"],
+                    validation_status=el_status,
+                )
+                memories_list.append(s_mem)
+                return kg, "DETAILED"
+            # Priority 2: Explicit user-enabled estimation rate (NEVER enabled by default)
+            if est_enabled and vol_m3 and vol_m3 > 0 and etype in rate_map:
+                kg, s_mem = calculate_steel_estimated(
+                    concrete_volume_m3=vol_m3,
+                    rate_kg_per_m3=rate_map[etype],
+                    element_type=etype,
+                    source_origin=f"{origin_str} (ESTIMATED_RATE)",
+                    criteria=ctx["criteria"],
+                    validation_status=el_status,
+                )
+                memories_list.append(s_mem)
+                return kg, "ESTIMATED"
+            return 0.0, "NONE"
 
         # 3a. Pillars
         for pillar in pillars:
@@ -291,6 +376,7 @@ def execute_dxf_pipeline_job(
                 criteria=ctx["criteria"],
                 validation_status=el_status,
             )
+            s_kg, s_src = _attach_steel(pillar.tag, "PILLAR", vol_m3, origin_str, el_status, memories)
             computed_elements.append(
                 (
                     pillar.temp_id,
@@ -312,6 +398,8 @@ def execute_dxf_pipeline_job(
                         is_excluded_from_totals=is_excluded,
                         concrete_volume_m3=vol_m3,
                         formwork_area_m2=form_m2,
+                        steel_weight_kg=s_kg,
+                        steel_source=s_src,
                         confidence_score=pillar.confidence_score,
                         validation_status=el_status,
                         source_layer=pillar.source_layer,
@@ -326,6 +414,7 @@ def execute_dxf_pipeline_job(
                 counts_by_type["PILLAR"] += 1
                 total_concrete += vol_m3 or 0.0
                 total_formwork += form_m2 or 0.0
+                total_steel += s_kg
 
         # 3b. Beams
         for beam in beams:
@@ -335,6 +424,7 @@ def execute_dxf_pipeline_job(
                 width_m=beam.width_m,
                 height_m=beam.height_m,
                 length_m=beam.length_m,
+                subtype=beam.subtype,
                 left_slab_thickness_m=beam.left_slab_thickness_m,
                 right_slab_thickness_m=beam.right_slab_thickness_m,
                 deduct_slab_in_concrete=False,  # Slabs are measured between inner beam faces -> zero double counting
@@ -344,6 +434,7 @@ def execute_dxf_pipeline_job(
                 criteria=ctx["criteria"],
                 validation_status=el_status,
             )
+            s_kg, s_src = _attach_steel(beam.tag, "BEAM", vol_m3, origin_str, el_status, memories)
             computed_elements.append(
                 (
                     beam.temp_id,
@@ -365,6 +456,8 @@ def execute_dxf_pipeline_job(
                         is_excluded_from_totals=False,
                         concrete_volume_m3=vol_m3,
                         formwork_area_m2=form_m2,
+                        steel_weight_kg=s_kg,
+                        steel_source=s_src,
                         confidence_score=beam.confidence_score,
                         validation_status=el_status,
                         source_layer=beam.source_layer,
@@ -378,6 +471,7 @@ def execute_dxf_pipeline_job(
             counts_by_type["BEAM"] += 1
             total_concrete += vol_m3 or 0.0
             total_formwork += form_m2 or 0.0
+            total_steel += s_kg
 
         # 3c. Slabs & Ramps
         for sr in slabs_ramps:
@@ -399,6 +493,7 @@ def execute_dxf_pipeline_job(
                 vol_m3, form_m2, memories = calculate_slab_quantities(
                     gross_area_m2=sr.projected_area_m2,
                     thickness_m=sr.thickness_m,
+                    subtype=sr.subtype,
                     perimeter_m=sr.perimeter_m,
                     openings_areas_m2=sr.openings_areas_m2,
                     quantity=1,
@@ -406,7 +501,7 @@ def execute_dxf_pipeline_job(
                     criteria=ctx["criteria"],
                     validation_status=el_status,
                 )
-
+            s_kg, s_src = _attach_steel(sr.tag, sr.element_type, vol_m3, origin_str, el_status, memories)
             computed_elements.append(
                 (
                     sr.temp_id,
@@ -428,6 +523,8 @@ def execute_dxf_pipeline_job(
                         is_excluded_from_totals=False,
                         concrete_volume_m3=vol_m3,
                         formwork_area_m2=form_m2,
+                        steel_weight_kg=s_kg,
+                        steel_source=s_src,
                         confidence_score=sr.confidence_score,
                         validation_status=el_status,
                         source_layer=sr.source_layer,
@@ -441,6 +538,199 @@ def execute_dxf_pipeline_job(
             counts_by_type[sr.element_type] += 1
             total_concrete += vol_m3 or 0.0
             total_formwork += form_m2 or 0.0
+            total_steel += s_kg
+
+        # 3d. Foundations (Blocks, Footings, Truncated Footings, Piles)
+        for fn in foundations:
+            el_status = audit_result.element_statuses.get(fn.temp_id, "PENDING_VALIDATION")
+            origin_str = f"{ctx['file_format']}:{ctx['original_filename']}#handle:{fn.source_handle}@layer:{fn.source_layer}"
+            vol_m3: float | None = None
+            form_m2: float | None = None
+            memories: list[Any] = []
+            if fn.height_m and fn.height_m > 0:
+                if fn.subtype == "PILE" and fn.diameter_m and fn.diameter_m > 0:
+                    vol_m3, form_m2, memories = calculate_foundation_quantities(
+                        subtype="PILE",
+                        diameter_m=fn.diameter_m,
+                        height_m=fn.height_m,
+                        quantity=1,
+                        source_origin=origin_str,
+                        criteria=ctx["criteria"],
+                        validation_status=el_status,
+                    )
+                elif fn.width_m and fn.length_m:
+                    vol_m3, form_m2, memories = calculate_foundation_quantities(
+                        subtype=fn.subtype,
+                        length_m=fn.length_m,
+                        width_m=fn.width_m,
+                        height_m=fn.height_m,
+                        top_length_m=fn.top_length_m,
+                        top_width_m=fn.top_width_m,
+                        base_skirt_height_m=fn.base_skirt_height_m,
+                        quantity=1,
+                        source_origin=origin_str,
+                        criteria=ctx["criteria"],
+                        validation_status=el_status,
+                    )
+            s_kg, s_src = _attach_steel(fn.tag, "FOUNDATION", vol_m3, origin_str, el_status, memories)
+            computed_elements.append(
+                (
+                    fn.temp_id,
+                    dict(
+                        element_type="FOUNDATION",
+                        subtype=fn.subtype,
+                        tag=fn.tag,
+                        continuity="INDEFINIDO",
+                        width_m=fn.width_m,
+                        length_m=fn.length_m,
+                        height_m=fn.height_m,
+                        diameter_m=fn.diameter_m,
+                        thickness_m=None,
+                        section_area_m2=fn.section_area_m2,
+                        perimeter_m=fn.perimeter_m,
+                        level_start_m=fn.level_start_m,
+                        level_end_m=None,
+                        quantity=1,
+                        is_excluded_from_totals=False,
+                        concrete_volume_m3=vol_m3,
+                        formwork_area_m2=form_m2,
+                        steel_weight_kg=s_kg,
+                        steel_source=s_src,
+                        confidence_score=fn.confidence_score,
+                        validation_status=el_status,
+                        source_layer=fn.source_layer,
+                        source_handle=fn.source_handle,
+                        geometry_json=fn.geometry_json,
+                        raw_metadata_json=fn.raw_metadata,
+                    ),
+                    memories,
+                )
+            )
+            counts_by_type["FOUNDATION"] += 1
+            total_concrete += vol_m3 or 0.0
+            total_formwork += form_m2 or 0.0
+            total_steel += s_kg
+
+        # 3e. Standalone Detailed Rebar Schedule (Quadro / Resumo de Aço NBR 7480)
+        if rebar_result.schedule_rows:
+            sched_kg = rebar_result.total_schedule_weight_kg
+            sched_origin = f"{ctx['file_format']}:{ctx['original_filename']}#QUADRO_ACO"
+            row_summaries = [
+                {
+                    "steel_grade": r.steel_grade,
+                    "diameter_mm": r.diameter_mm,
+                    "total_length_m": r.total_length_m,
+                    "computed_weight_kg": r.computed_weight_kg,
+                    "printed_weight_kg": r.printed_weight_kg,
+                }
+                for r in rebar_result.schedule_rows
+            ]
+            sched_mem = CalculationMemoryRecord(
+                metric_type="STEEL_WEIGHT",
+                inputs={"steel_source": "DETAILED", "standard": "ABNT NBR 7480", "schedule_rows": row_summaries},
+                formula_expression=(
+                    f"P_aco_quadro = Σ (L_total_bitola × massa_linear_NBR7480) = "
+                    f"{sched_kg:.3f} kg ({len(rebar_result.schedule_rows)} bitolas/linhas)"
+                ),
+                raw_result=sched_kg,
+                final_result=sched_kg,
+                unit="kg",
+                source_origin=sched_origin,
+                algorithm_version=ALGORITHM_VERSION,
+                validation_status="PENDING_VALIDATION",
+            )
+            ax, ay = rebar_result.table_anchor_position_m or (0.0, 0.0)
+            computed_elements.append(
+                (
+                    "steel_schedule_1",
+                    dict(
+                        element_type="SPECIAL",
+                        subtype="STEEL_SCHEDULE",
+                        tag="QUADRO-ACO",
+                        continuity="INDEFINIDO",
+                        width_m=None,
+                        length_m=None,
+                        height_m=None,
+                        diameter_m=None,
+                        thickness_m=None,
+                        section_area_m2=None,
+                        perimeter_m=None,
+                        level_start_m=ctx["level_start_m"],
+                        level_end_m=None,
+                        quantity=len(rebar_result.schedule_rows),
+                        is_excluded_from_totals=False,
+                        concrete_volume_m3=0.0,
+                        formwork_area_m2=0.0,
+                        steel_weight_kg=sched_kg,
+                        steel_source="DETAILED",
+                        confidence_score=0.94,
+                        validation_status="PENDING_VALIDATION",
+                        source_layer=rebar_result.schedule_rows[0].source_layer,
+                        source_handle="QUADRO_ACO",
+                        geometry_json={
+                            "kind": "polygon",
+                            "points": [[ax - 0.5, ay - 0.5], [ax + 0.5, ay - 0.5], [ax + 0.5, ay + 0.5], [ax - 0.5, ay + 0.5]],
+                            "centroid": [round(ax, 4), round(ay, 4)],
+                            "bounds": [ax - 0.5, ay - 0.5, ax + 0.5, ay + 0.5],
+                        },
+                        raw_metadata_json={"schedule_rows": row_summaries},
+                    ),
+                    [sched_mem],
+                )
+            )
+            counts_by_type["SPECIAL"] += 1
+            total_steel += sched_kg
+
+        # Also persist any unattached inline rebar callout groups (e.g. standalone detailing sheet)
+        for un_idx, rc in enumerate([c for c in rebar_result.element_callouts if c.element_tag is None], start=1):
+            rc_origin = f"{ctx['file_format']}:{ctx['original_filename']}#REBAR_DETAIL_{un_idx}"
+            kg, s_mem = calculate_steel_detailed(
+                items=rc.items,
+                source_origin=rc_origin,
+                criteria=ctx["criteria"],
+                validation_status="PENDING_VALIDATION",
+            )
+            ax, ay = rc.position_m
+            computed_elements.append(
+                (
+                    f"rebar_detail_{un_idx}",
+                    dict(
+                        element_type="SPECIAL",
+                        subtype="REBAR_DETAIL",
+                        tag=f"ARM-{un_idx:02d}",
+                        continuity="INDEFINIDO",
+                        width_m=None,
+                        length_m=None,
+                        height_m=None,
+                        diameter_m=None,
+                        thickness_m=None,
+                        section_area_m2=None,
+                        perimeter_m=None,
+                        level_start_m=ctx["level_start_m"],
+                        level_end_m=None,
+                        quantity=len(rc.items),
+                        is_excluded_from_totals=False,
+                        concrete_volume_m3=0.0,
+                        formwork_area_m2=0.0,
+                        steel_weight_kg=kg,
+                        steel_source="DETAILED",
+                        confidence_score=0.90,
+                        validation_status="PENDING_VALIDATION",
+                        source_layer=rc.source_layer,
+                        source_handle=f"REBAR_{un_idx}",
+                        geometry_json={
+                            "kind": "polygon",
+                            "points": [[ax - 0.3, ay - 0.3], [ax + 0.3, ay - 0.3], [ax + 0.3, ay + 0.3], [ax - 0.3, ay + 0.3]],
+                            "centroid": [round(ax, 4), round(ay, 4)],
+                            "bounds": [ax - 0.3, ay - 0.3, ax + 0.3, ay + 0.3],
+                        },
+                        raw_metadata_json={"raw_texts": rc.raw_texts[:12]},
+                    ),
+                    [s_mem],
+                )
+            )
+            counts_by_type["SPECIAL"] += 1
+            total_steel += kg
 
         # Stage 4: Single fast atomic DB write transaction
         owns_write = db_session is None
@@ -497,8 +787,6 @@ def execute_dxf_pipeline_job(
                         revision_id=ctx["revision_id"],
                         floor_id=ctx["floor_id"],
                         source_file_id=ctx["file_id"],
-                        steel_weight_kg=0.0,
-                        steel_source="NONE",
                         recognition_source="DXF_DETERMINISTIC",
                         **el_kwargs,
                     )
@@ -552,15 +840,20 @@ def execute_dxf_pipeline_job(
             active_total = sum(counts_by_type.values())
             summary: dict[str, Any] = {
                 "cad_convention": parse_result.preflight["cad_convention"],
+                "cad_profile": parse_result.preflight.get("cad_profile"),
+                "reader_mode": parse_result.preflight.get("reader_mode"),
                 "elements_active": active_total,
                 "pillars_detected": len(pillars),
                 "pillars_active": counts_by_type["PILLAR"],
                 "beams_active": counts_by_type["BEAM"],
                 "slabs_active": counts_by_type["SLAB"],
                 "ramps_active": counts_by_type["RAMP"],
+                "foundations_active": counts_by_type["FOUNDATION"],
+                "special_active": counts_by_type["SPECIAL"],
                 "pillars_excluded_duplicates": len(audit_result.excluded_temp_ids),
                 "concrete_volume_m3": round(total_concrete, 4),
                 "formwork_area_m2": round(total_formwork, 4),
+                "steel_weight_kg": round(total_steel, 3),
                 "audit_findings_total": len(audit_result.findings),
                 "audit_findings_critical": critical_count,
                 "effective_unit": parse_result.unit_resolution.effective_unit,
@@ -575,8 +868,9 @@ def execute_dxf_pipeline_job(
                 100,
                 (
                     f"Pipeline finalizado: {counts_by_type['PILLAR']} pilares, {counts_by_type['BEAM']} vigas, "
-                    f"{counts_by_type['SLAB']} lajes, {counts_by_type['RAMP']} rampas | "
-                    f"{total_concrete:.3f} m³ concreto | {total_formwork:.2f} m² fôrma."
+                    f"{counts_by_type['SLAB']} lajes, {counts_by_type['RAMP']} rampas, "
+                    f"{counts_by_type['FOUNDATION']} fundações | "
+                    f"{total_concrete:.3f} m³ concreto | {total_formwork:.2f} m² fôrma | {total_steel:.1f} kg aço."
                 ),
             )
 

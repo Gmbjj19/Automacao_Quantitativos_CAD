@@ -15,7 +15,9 @@ from shapely.strtree import STRtree
 
 from app.engine.beam_recognizer import RecognizedBeam
 from app.engine.dxf_parser import DxfParseResult
+from app.engine.foundation_recognizer import RecognizedFoundation
 from app.engine.pillar_recognizer import RecognizedPillar
+from app.engine.rebar_schedule_extractor import RebarExtractionResult
 from app.engine.slab_recognizer import RecognizedSlabOrRamp
 from app.models.project import DEFAULT_MEASUREMENT_CRITERIA
 
@@ -43,15 +45,18 @@ def run_technical_audit(
     pillars: list[RecognizedPillar],
     beams: list[RecognizedBeam] | None = None,
     slabs_ramps: list[RecognizedSlabOrRamp] | None = None,
+    foundations: list[RecognizedFoundation] | None = None,
+    rebar_result: RebarExtractionResult | None = None,
     criteria: dict[str, Any] | None = None,
 ) -> AuditRunResult:
-    """Execute full deterministic engineering audit over pillars, beams, slabs and ramps."""
+    """Execute full deterministic engineering audit over pillars, beams, slabs, ramps, foundations and steel."""
     cfg = dict(DEFAULT_MEASUREMENT_CRITERIA)
     if criteria:
         cfg.update(criteria)
 
     beams = beams or []
     slabs_ramps = slabs_ramps or []
+    foundations = foundations or []
 
     min_side = float(cfg["min_pillar_side_m"])
     max_side = float(cfg["max_pillar_side_m"])
@@ -111,7 +116,7 @@ def run_technical_audit(
             )
         )
 
-    if not pillars and not beams and not slabs_ramps:
+    if not pillars and not beams and not slabs_ramps and not foundations and not (rebar_result and rebar_result.has_detailed_steel):
         findings.append(
             AuditFindingSpec(
                 code="NO_STRUCTURAL_ELEMENTS_DETECTED",
@@ -516,6 +521,75 @@ def run_technical_audit(
                     evidence={"projected_area_m2": s.projected_area_m2},
                 )
             )
+        if s.element_type == "SLAB" and s.subtype in ("NERVURADA", "TRELICADA", "PRE_MOLDADA"):
+            factor_key = "slab_ribbed_concrete_factor" if s.subtype == "NERVURADA" else "slab_trelicada_concrete_factor"
+            findings.append(
+                AuditFindingSpec(
+                    code="RIBBED_SLAB_FACTOR_APPLIED",
+                    severity="PENDING_VALIDATION",
+                    title=f"Fator de enchimento aplicado em laje {s.subtype} ({label})",
+                    description=(
+                        f"Aplicado fator de concreto {cfg.get(factor_key, 0.65):.2f} conforme critérios da revisão "
+                        f"para laje não maciça ({s.subtype}). Confirme o molde/enchimento na prancha."
+                    ),
+                    element_temp_id=s.temp_id,
+                    evidence={"subtype": s.subtype, "factor": cfg.get(factor_key, 0.65)},
+                )
+            )
+
+    # 6. Foundation checks
+    for fn in foundations:
+        label = fn.tag or f"Fundação {fn.source_handle}"
+        if not fn.tag:
+            findings.append(
+                AuditFindingSpec(
+                    code="UNTAGGED_ELEMENT",
+                    severity="PENDING_VALIDATION",
+                    title=f"Fundação ({fn.subtype}) sem identificação ({fn.source_handle})",
+                    description=f"Elemento de fundação na camada '{fn.source_layer}' sem rótulo BL##/SAP##/EST## associado.",
+                    element_temp_id=fn.temp_id,
+                    evidence={"subtype": fn.subtype, "layer": fn.source_layer},
+                )
+            )
+        if fn.height_m is None or fn.height_m <= 0:
+            critical_temp_ids.add(fn.temp_id)
+            findings.append(
+                AuditFindingSpec(
+                    code="MISSING_FOUNDATION_HEIGHT",
+                    severity="CRITICAL",
+                    title=f"Altura/profundidade ausente na fundação ({label})",
+                    description=(
+                        f"Fundação {fn.subtype} reconhecida em planta, porém sem cota H=/L= associada. "
+                        f"O motor matemático não inventa alturas: informe via edição controlada."
+                    ),
+                    element_temp_id=fn.temp_id,
+                    evidence={"subtype": fn.subtype, "width_m": fn.width_m, "length_m": fn.length_m, "diameter_m": fn.diameter_m},
+                )
+            )
+
+    # 7. Detailed Rebar Schedule cross-checks (NBR 7480)
+    if rebar_result and rebar_result.schedule_rows:
+        for row in rebar_result.schedule_rows:
+            if row.mass_discrepancy_pct is not None and row.mass_discrepancy_pct > 5.0:
+                findings.append(
+                    AuditFindingSpec(
+                        code="STEEL_TABLE_MASS_MISMATCH",
+                        severity="WARNING",
+                        title=f"Divergência de massa no Quadro de Aço ({row.steel_grade} Ø{row.diameter_mm}mm)",
+                        description=(
+                            f"Peso impresso na tabela ({row.printed_weight_kg} kg) difere {row.mass_discrepancy_pct:.1f}% "
+                            f"do cálculo NBR 7480 ({row.total_length_m} m → {row.computed_weight_kg} kg)."
+                        ),
+                        evidence={
+                            "steel_grade": row.steel_grade,
+                            "diameter_mm": row.diameter_mm,
+                            "total_length_m": row.total_length_m,
+                            "computed_weight_kg": row.computed_weight_kg,
+                            "printed_weight_kg": row.printed_weight_kg,
+                            "discrepancy_pct": row.mass_discrepancy_pct,
+                        },
+                    )
+                )
 
     element_statuses: dict[str, str] = {}
     for p in pillars:
@@ -524,6 +598,8 @@ def run_technical_audit(
         element_statuses[b.temp_id] = "CRITICAL_BLOCKED" if b.temp_id in critical_temp_ids else "PENDING_VALIDATION"
     for s in slabs_ramps:
         element_statuses[s.temp_id] = "CRITICAL_BLOCKED" if s.temp_id in critical_temp_ids else "PENDING_VALIDATION"
+    for fn in foundations:
+        element_statuses[fn.temp_id] = "CRITICAL_BLOCKED" if fn.temp_id in critical_temp_ids else "PENDING_VALIDATION"
 
     return AuditRunResult(
         findings=findings,

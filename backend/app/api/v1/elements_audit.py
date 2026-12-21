@@ -12,6 +12,7 @@ from app.api.deps import TenantContext, require_permission
 from app.core.database import get_db
 from app.engine.math_engine import (
     calculate_beam_quantities,
+    calculate_foundation_quantities,
     calculate_pillar_quantities,
     calculate_ramp_quantities,
     calculate_slab_quantities,
@@ -384,7 +385,7 @@ def update_element_controlled(
     # Auto-resolve missing dimension findings when user supplies the missing input
     resolved_codes = []
     if el.height_m and el.height_m > 0:
-        resolved_codes.extend(["MISSING_HEIGHT", "MISSING_BEAM_HEIGHT"])
+        resolved_codes.extend(["MISSING_HEIGHT", "MISSING_BEAM_HEIGHT", "VARIABLE_BEAM_HEIGHT", "MISSING_FOUNDATION_HEIGHT"])
     if el.thickness_m and el.thickness_m > 0:
         resolved_codes.append("MISSING_SLAB_THICKNESS")
     if payload.slope_pct is not None:
@@ -422,9 +423,11 @@ def update_element_controlled(
             width_m=el.width_m,
             height_m=el.height_m,
             length_m=el.length_m,
+            subtype=el.subtype,
             left_slab_thickness_m=float(meta_now.get("left_slab_thickness_m", 0.0)),
             right_slab_thickness_m=float(meta_now.get("right_slab_thickness_m", 0.0)),
             deduct_slab_in_concrete=False,
+            intersection_deduction_m3=float(meta_now.get("beam_intersection_deduction_m3", 0.0)),
             quantity=el.quantity,
             source_origin=origin_str,
             criteria=criteria,
@@ -434,6 +437,7 @@ def update_element_controlled(
         vol_m3, form_m2, memories = calculate_slab_quantities(
             gross_area_m2=el.section_area_m2,
             thickness_m=el.thickness_m,
+            subtype=el.subtype,
             perimeter_m=el.perimeter_m or 0.0,
             openings_areas_m2=meta_now.get("openings_areas_m2") or [],
             quantity=el.quantity,
@@ -441,6 +445,36 @@ def update_element_controlled(
             criteria=criteria,
             validation_status="PENDING_VALIDATION",
         )
+    elif el.element_type == "FOUNDATION":
+        if el.height_m and el.height_m > 0:
+            if el.subtype == "PILE" and el.diameter_m and el.diameter_m > 0:
+                vol_m3, form_m2, memories = calculate_foundation_quantities(
+                    subtype="PILE",
+                    diameter_m=el.diameter_m,
+                    height_m=el.height_m,
+                    quantity=el.quantity,
+                    source_origin=origin_str,
+                    criteria=criteria,
+                    validation_status="PENDING_VALIDATION",
+                )
+            elif el.width_m and el.length_m:
+                vol_m3, form_m2, memories = calculate_foundation_quantities(
+                    subtype=el.subtype,
+                    length_m=el.length_m,
+                    width_m=el.width_m,
+                    height_m=el.height_m,
+                    top_length_m=meta_now.get("top_length_m"),
+                    top_width_m=meta_now.get("top_width_m"),
+                    base_skirt_height_m=float(meta_now.get("base_skirt_height_m") or 0.0),
+                    quantity=el.quantity,
+                    source_origin=origin_str,
+                    criteria=criteria,
+                    validation_status="PENDING_VALIDATION",
+                )
+            else:
+                vol_m3, form_m2, memories = None, None, []
+        else:
+            vol_m3, form_m2, memories = None, None, []
     elif el.element_type == "RAMP":
         proj_area = float(meta_now.get("projected_area_m2") or el.section_area_m2 or 0.0)
         if payload.section_area_m2 is not None:

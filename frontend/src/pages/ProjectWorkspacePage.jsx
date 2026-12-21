@@ -29,6 +29,7 @@ const DIST_META = {
   BEAM: { label: 'Vigas', bar: 'bg-emerald-400', dot: 'bg-emerald-400', text: 'text-emerald-300' },
   SLAB: { label: 'Lajes', bar: 'bg-indigo-400', dot: 'bg-indigo-400', text: 'text-indigo-300' },
   RAMP: { label: 'Lajes Rampa', bar: 'bg-amber-400', dot: 'bg-amber-400', text: 'text-amber-300' },
+  FOUNDATION: { label: 'Fundações', bar: 'bg-teal-400', dot: 'bg-teal-400', text: 'text-teal-300' },
 };
 
 export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRevision }) {
@@ -201,7 +202,7 @@ export function ProjectWorkspacePage({ projectId, revisionId, onBack, onChangeRe
   }
 
   const s = workspace.summary;
-  const distTypes = ['PILLAR', 'BEAM', 'SLAB', 'RAMP']
+  const distTypes = ['PILLAR', 'BEAM', 'SLAB', 'RAMP', 'FOUNDATION']
     .map((key) => {
       const row = (s.by_type || []).find((x) => x.element_type === key);
       const vol = row?.concrete_m3 || 0;

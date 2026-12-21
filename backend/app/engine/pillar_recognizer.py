@@ -326,6 +326,7 @@ def recognize_pillars(
         cfg.update(criteria)
 
     is_tqs = parse_result.is_tqs_convention
+    cad_profile = parse_result.cad_profile
     excluded_handles = parse_result.excluded_detail_handles or set()
     min_side = float(cfg.get("min_pillar_side_m", 0.10))
     max_side_filter = float(cfg.get("max_pillar_side_m", 4.0)) * 3.5
@@ -350,7 +351,7 @@ def recognize_pillars(
             continue
         minx, miny, maxx, maxy = poly.bounds
         span_x, span_y = maxx - minx, maxy - miny
-        on_pillar_layer = is_pillar_layer(ext_poly.layer, is_tqs)
+        on_pillar_layer = cad_profile.is_pillar_layer(ext_poly.layer)
 
         if is_tqs and not on_pillar_layer:
             continue
@@ -389,7 +390,7 @@ def recognize_pillars(
         if ext_circle.handle in excluded_handles:
             continue
         diam = round(2.0 * ext_circle.radius_m, 4)
-        on_pillar_layer = is_pillar_layer(ext_circle.layer, is_tqs)
+        on_pillar_layer = cad_profile.is_pillar_layer(ext_circle.layer)
         if is_tqs and not on_pillar_layer:
             continue
         if not on_pillar_layer and (diam < min_side * 0.7 or diam > max_side_filter):

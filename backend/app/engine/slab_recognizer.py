@@ -165,6 +165,7 @@ def recognize_slabs_and_ramps(
 ) -> list[RecognizedSlabOrRamp]:
     """Recognize structural slabs (SLAB) and inclined ramp slabs (RAMP) deterministically."""
     is_tqs = parse_result.is_tqs_convention
+    cad_profile = parse_result.cad_profile
     excluded = parse_result.excluded_detail_handles or set()
     eff_level = level_start_m if level_start_m is not None else parse_result.detected_floor_elevation_m
 
@@ -173,7 +174,7 @@ def recognize_slabs_and_ramps(
     for ep in parse_result.polygons:
         if ep.handle in excluded:
             continue
-        if is_slab_layer(ep.layer, is_tqs) and ep.polygon_m.area >= 0.35:
+        if cad_profile.is_slab_layer(ep.layer) and ep.polygon_m.area >= 0.35:
             src_kind = f"LAYER_{ep.layer}" if is_tqs else "EXPLICIT_SLAB_LAYER"
             candidates.append((src_kind, ep.handle, ep.layer, ep.polygon_m))
 
@@ -229,7 +230,7 @@ def recognize_slabs_and_ramps(
     opening_polys: list[Polygon] = [
         ep.polygon_m
         for ep in parse_result.polygons
-        if ep.handle not in excluded and is_opening_layer(ep.layer, is_tqs) and 0.04 <= ep.polygon_m.area <= 25.0
+        if ep.handle not in excluded and cad_profile.is_opening_layer(ep.layer) and 0.04 <= ep.polygon_m.area <= 25.0
     ]
     open_tree = STRtree(opening_polys) if opening_polys else None
 

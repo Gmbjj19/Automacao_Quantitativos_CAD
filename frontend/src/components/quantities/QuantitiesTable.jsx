@@ -31,10 +31,38 @@ const TYPE_META = {
     bar: 'from-amber-500 via-amber-400 to-transparent',
     dot: 'bg-amber-400',
   },
+  FOUNDATION: {
+    label: 'Fundação',
+    plural: 'Fundações',
+    badge: 'bg-teal-500/15 text-teal-300 border-teal-400/35',
+    bar: 'from-teal-500 via-teal-400 to-transparent',
+    dot: 'bg-teal-400',
+  },
+  SPECIAL: {
+    label: 'Armadura / Esp.',
+    plural: 'Aço / Especiais',
+    badge: 'bg-purple-500/15 text-purple-300 border-purple-400/35',
+    bar: 'from-purple-500 via-purple-400 to-transparent',
+    dot: 'bg-purple-400',
+  },
 };
 
 function formatDims(el) {
   const d = el.dimensions || {};
+  if (el.element_type === 'FOUNDATION') {
+    const h = d.height_m ? ` × H=${d.height_m.toFixed(2)}m` : ' × H=PEND';
+    if (el.subtype === 'PILE' && d.diameter_m) {
+      return `Estaca Ø${(d.diameter_m * 100).toFixed(0)} cm${h}`;
+    }
+    if (d.width_m && d.length_m) {
+      const pfx = el.subtype === 'FOOTING_TRUNCATED' ? 'Sap.Tronco ' : el.subtype === 'PILE_CAP' ? 'Bloco ' : 'Sapata ';
+      return `${pfx}${(d.width_m * 100).toFixed(0)}×${(d.length_m * 100).toFixed(0)} cm${h}`;
+    }
+    return `${el.subtype}${h}`;
+  }
+  if (el.element_type === 'SPECIAL') {
+    return `${el.subtype} (${el.quantity} pos.)`;
+  }
   if (el.element_type === 'BEAM') {
     const bw = d.width_m ? `${(d.width_m * 100).toFixed(1)}` : '?';
     const bh = d.height_m ? `${(d.height_m * 100).toFixed(1)}` : 'PEND';
@@ -146,8 +174,8 @@ export function QuantitiesTable({
     <div className="space-y-4">
       {/* Interactive Consolidation Cards by Structural Type */}
       {summaryByType?.length > 0 && (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {['PILLAR', 'BEAM', 'SLAB', 'RAMP'].map((tKey) => {
+        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+          {['PILLAR', 'BEAM', 'SLAB', 'RAMP', 'FOUNDATION'].map((tKey) => {
             const meta = TYPE_META[tKey];
             const item = summaryByType.find((x) => x.element_type === tKey);
             const active = typeFilter === tKey;
@@ -212,6 +240,8 @@ export function QuantitiesTable({
           <option value="BEAM">Vigas</option>
           <option value="SLAB">Lajes</option>
           <option value="RAMP">Lajes Rampa</option>
+          <option value="FOUNDATION">Fundações</option>
+          <option value="SPECIAL">Armaduras / Especiais</option>
         </select>
         <select
           value={floorFilter}
@@ -336,8 +366,19 @@ export function QuantitiesTable({
                           ? el.quantities.formwork_area_m2.toFixed(4)
                           : '—'}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono text-silver-400 tabular-nums whitespace-nowrap">
-                        {(el.quantities.steel_weight_kg || 0).toFixed(2)}
+                      <td className="py-3 px-3 text-right font-mono text-silver-300 tabular-nums whitespace-nowrap">
+                        <div>{(el.quantities.steel_weight_kg || 0).toFixed(2)}</div>
+                        {el.quantities.steel_source && el.quantities.steel_source !== 'NONE' && (
+                          <span
+                            className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-sans font-semibold ${
+                              el.quantities.steel_source === 'DETAILED'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {el.quantities.steel_source === 'DETAILED' ? 'NBR 7480' : 'ESTIMADO'}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <StatusBadge value={el.validation_status} />

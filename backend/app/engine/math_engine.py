@@ -20,7 +20,7 @@ from app.engine.steel_tables import RebarItemSpec, get_linear_mass_kg_m
 from app.models.project import DEFAULT_MEASUREMENT_CRITERIA
 
 
-ALGORITHM_VERSION = "math-engine-1.1.0"
+ALGORITHM_VERSION = "math-engine-2.0.0"
 PI_DEC = Decimal("3.14159265358979323846")
 
 
@@ -186,6 +186,7 @@ def calculate_beam_quantities(
     width_m: float | None,
     height_m: float | None,
     length_m: float | None,
+    subtype: str = "CONVENTIONAL",
     slab_thickness_deduction_m: float = 0.0,
     left_slab_thickness_m: float | None = None,
     right_slab_thickness_m: float | None = None,
@@ -229,6 +230,8 @@ def calculate_beam_quantities(
     final_vol = _round_dec(raw_vol, c_dec)
 
     deduct_slab_side = bool(cfg.get("beam_deduct_slab_thickness_on_sides", True))
+    if subtype == "INVERTED" and bool(cfg.get("beam_inverted_full_side_formwork", False)):
+        deduct_slab_side = False
     include_bottom = bool(cfg.get("beam_include_bottom_formwork", True))
     h_side_l = max(Decimal("0"), h - (h_slab_l if deduct_slab_side else Decimal("0")))
     h_side_r = max(Decimal("0"), h - (h_slab_r if deduct_slab_side else Decimal("0")))
@@ -240,6 +243,7 @@ def calculate_beam_quantities(
         CalculationMemoryRecord(
             metric_type="CONCRETE_VOLUME",
             inputs={
+                "subtype": subtype,
                 "width_m": float(w),
                 "height_m": float(h),
                 "slab_thickness_deduction_m": float(slab_ded_conc),
@@ -290,6 +294,7 @@ def calculate_slab_quantities(
     *,
     gross_area_m2: float | None,
     thickness_m: float | None,
+    subtype: str = "MACICA",
     perimeter_m: float = 0.0,
     openings_areas_m2: list[float] | None = None,
     quantity: int = 1,
@@ -297,7 +302,7 @@ def calculate_slab_quantities(
     criteria: dict[str, Any] | None = None,
     validation_status: str = "PENDING_VALIDATION",
 ) -> tuple[float | None, float | None, list[CalculationMemoryRecord]]:
-    """Deterministic concrete and formwork calculation for structural slabs with opening deductions."""
+    """Deterministic concrete and formwork calculation for structural slabs (solid, ribbed, treliçada, pre-cast)."""
     cfg = _merge_criteria(criteria)
     c_dec = int(cfg["concrete_round_decimals"])
     f_dec = int(cfg["formwork_round_decimals"])
@@ -306,6 +311,13 @@ def calculate_slab_quantities(
 
     if not gross_area_m2 or not thickness_m or gross_area_m2 <= 0 or thickness_m <= 0 or quantity <= 0:
         return None, None, []
+
+    if subtype == "NERVURADA":
+        fill_factor = _dec(float(cfg.get("slab_ribbed_concrete_factor", 0.65)))
+    elif subtype in ("TRELICADA", "PRE_MOLDADA"):
+        fill_factor = _dec(float(cfg.get("slab_trelicada_concrete_factor", 0.55)))
+    else:
+        fill_factor = Decimal("1")
 
     openings = openings_areas_m2 or []
     concrete_open_ded = sum((_dec(a) for a in openings if a > 0), Decimal("0"))
@@ -317,7 +329,7 @@ def calculate_slab_quantities(
     qty = _dec(quantity)
 
     net_area_concrete = max(Decimal("0"), gross - concrete_open_ded)
-    raw_vol = net_area_concrete * thick * qty
+    raw_vol = net_area_concrete * thick * fill_factor * qty
     final_vol = _round_dec(raw_vol, c_dec)
 
     net_area_form = max(Decimal("0"), gross - formwork_open_ded)
@@ -325,18 +337,21 @@ def calculate_slab_quantities(
     raw_form = (net_area_form + edge_area) * qty
     final_form = _round_dec(raw_form, f_dec)
 
+    factor_str = f" × {fill_factor:.2f} (fator {subtype})" if fill_factor != Decimal("1") else ""
     memories = [
         CalculationMemoryRecord(
             metric_type="CONCRETE_VOLUME",
             inputs={
+                "subtype": subtype,
                 "gross_area_m2": float(gross),
                 "openings_deducted_m2": float(concrete_open_ded),
                 "thickness_m": float(thick),
+                "concrete_fill_factor": float(fill_factor),
                 "quantity": quantity,
             },
             formula_expression=(
-                f"V = (Área_Bruta - Aberturas) × Espessura × Qtd = "
-                f"({gross:.4f} - {concrete_open_ded:.4f}) × {thick:.4f} × {quantity}"
+                f"V = (Área_Bruta - Aberturas) × Espessura{factor_str} × Qtd = "
+                f"({gross:.4f} - {concrete_open_ded:.4f}) × {thick:.4f}{factor_str} × {quantity}"
             ),
             raw_result=float(raw_vol),
             final_result=float(final_vol),
@@ -477,9 +492,10 @@ def calculate_ramp_quantities(
 def calculate_foundation_quantities(
     *,
     subtype: str,
-    length_m: float,
-    width_m: float,
-    height_m: float,
+    length_m: float | None = None,
+    width_m: float | None = None,
+    height_m: float | None = None,
+    diameter_m: float | None = None,
     top_length_m: float | None = None,
     top_width_m: float | None = None,
     base_skirt_height_m: float = 0.0,
@@ -488,12 +504,50 @@ def calculate_foundation_quantities(
     criteria: dict[str, Any] | None = None,
     validation_status: str = "PENDING_VALIDATION",
 ) -> tuple[float, float, list[CalculationMemoryRecord]]:
-    """Deterministic concrete and formwork calculation for foundation blocks and truncated footings."""
+    """Deterministic concrete and formwork calculation for pile caps, truncated/rectangular footings, and piles."""
     cfg = _merge_criteria(criteria)
     c_dec = int(cfg["concrete_round_decimals"])
     f_dec = int(cfg["formwork_round_decimals"])
 
-    if length_m <= 0 or width_m <= 0 or height_m <= 0 or quantity <= 0:
+    if subtype == "PILE":
+        if not diameter_m or not height_m or diameter_m <= 0 or height_m <= 0 or quantity <= 0:
+            raise ValueError("Pile diameter, depth/height and quantity must be strictly positive.")
+        d, h, qty = _dec(diameter_m), _dec(height_m), _dec(quantity)
+        area_sec = PI_DEC * d * d / Decimal("4")
+        raw_vol = area_sec * h * qty
+        inc_pile_form = bool(cfg.get("foundation_pile_include_formwork", False))
+        raw_form = (PI_DEC * d * h * qty) if inc_pile_form else Decimal("0")
+        final_vol = _round_dec(raw_vol, c_dec)
+        final_form = _round_dec(raw_form, f_dec)
+        memories = [
+            CalculationMemoryRecord(
+                metric_type="CONCRETE_VOLUME",
+                inputs={"subtype": subtype, "diameter_m": float(d), "height_m": float(h), "quantity": quantity},
+                formula_expression=f"V_estaca = (π × D² / 4) × L × Qtd = (π × {d:.4f}² / 4) × {h:.4f} × {quantity}",
+                raw_result=float(raw_vol),
+                final_result=float(final_vol),
+                unit="m3",
+                source_origin=source_origin,
+                algorithm_version=ALGORITHM_VERSION,
+                validation_status=validation_status,
+            ),
+            CalculationMemoryRecord(
+                metric_type="FORMWORK_AREA",
+                inputs={"subtype": subtype, "diameter_m": float(d), "height_m": float(h), "include_formwork": inc_pile_form, "quantity": quantity},
+                formula_expression=(
+                    f"A_forma_estaca = π × {d:.4f} × {h:.4f} × {quantity}" if inc_pile_form else "A_forma_estaca = 0 (escavada/moldada in loco)"
+                ),
+                raw_result=float(raw_form),
+                final_result=float(final_form),
+                unit="m2",
+                source_origin=source_origin,
+                algorithm_version=ALGORITHM_VERSION,
+                validation_status=validation_status,
+            ),
+        ]
+        return float(final_vol), float(final_form), memories
+
+    if not length_m or not width_m or not height_m or length_m <= 0 or width_m <= 0 or height_m <= 0 or quantity <= 0:
         raise ValueError("Foundation dimensions and quantity must be strictly positive.")
 
     l, w, h, qty = _dec(length_m), _dec(width_m), _dec(height_m), _dec(quantity)
@@ -590,6 +644,44 @@ def calculate_steel_detailed(
         inputs={"steel_source": "DETAILED", "standard": "ABNT NBR 7480", "items": breakdown},
         formula_expression=f"P_aco = Σ (N_barras × L_efetivo × massa_linear_NBR7480) = {final_kg:.3f} kg ({len(items)} posições)",
         raw_result=float(total_kg),
+        final_result=float(final_kg),
+        unit="kg",
+        source_origin=source_origin,
+        algorithm_version=ALGORITHM_VERSION,
+        validation_status=validation_status,
+    )
+    return float(final_kg), memory
+
+
+def calculate_steel_estimated(
+    *,
+    concrete_volume_m3: float,
+    rate_kg_per_m3: float,
+    element_type: str,
+    source_origin: str = "RATE_ESTIMATION",
+    criteria: dict[str, Any] | None = None,
+    validation_status: str = "PENDING_VALIDATION",
+) -> tuple[float, CalculationMemoryRecord]:
+    """Explicitly labeled ESTIMATED steel weight (ONLY invoked when user enables steel_estimation_enabled)."""
+    cfg = _merge_criteria(criteria)
+    s_dec = int(cfg["steel_round_decimals"])
+    vol = _dec(max(0.0, concrete_volume_m3))
+    rate = _dec(max(0.0, rate_kg_per_m3))
+    raw_kg = vol * rate
+    final_kg = _round_dec(raw_kg, s_dec)
+    memory = CalculationMemoryRecord(
+        metric_type="STEEL_WEIGHT",
+        inputs={
+            "steel_source": "ESTIMATED",
+            "element_type": element_type,
+            "concrete_volume_m3": float(vol),
+            "rate_kg_per_m3": float(rate),
+        },
+        formula_expression=(
+            f"P_aco_ESTIMADO = V_concreto × Taxa({element_type}) = "
+            f"{vol:.4f} m³ × {rate:.1f} kg/m³ = {final_kg:.2f} kg [ESTIMATIVA]"
+        ),
+        raw_result=float(raw_kg),
         final_result=float(final_kg),
         unit="kg",
         source_origin=source_origin,

@@ -6,6 +6,7 @@ const TYPE_ACCENT = {
   BEAM: 'from-emerald-500 via-emerald-400 to-transparent',
   SLAB: 'from-indigo-500 via-indigo-400 to-transparent',
   RAMP: 'from-amber-500 via-amber-400 to-transparent',
+  FOUNDATION: 'from-teal-500 via-teal-400 to-transparent',
 };
 
 export function ElementEditModal({ element, floors, onClose, onSave }) {
@@ -55,6 +56,14 @@ export function ElementEditModal({ element, floors, onClose, onSave }) {
         if (widthM !== '' && widthM !== null) payload.width_m = Number(widthM);
         if (heightM !== '' && heightM !== null) payload.height_m = Number(heightM);
         if (lengthM !== '' && lengthM !== null) payload.length_m = Number(lengthM);
+      } else if (element.element_type === 'FOUNDATION') {
+        if (heightM !== '' && heightM !== null) payload.height_m = Number(heightM);
+        if (element.subtype === 'PILE' && diameterM !== '' && diameterM !== null) {
+          payload.diameter_m = Number(diameterM);
+        } else {
+          if (widthM !== '' && widthM !== null) payload.width_m = Number(widthM);
+          if (lengthM !== '' && lengthM !== null) payload.length_m = Number(lengthM);
+        }
       } else if (element.element_type === 'SLAB' || element.element_type === 'RAMP') {
         if (thicknessM !== '' && thicknessM !== null) payload.thickness_m = Number(thicknessM);
         if (areaM2 !== '' && areaM2 !== null) payload.section_area_m2 = Number(areaM2);
@@ -258,6 +267,58 @@ export function ElementEditModal({ element, floors, onClose, onSave }) {
                     step="0.01"
                     value={lengthM}
                     onChange={(e) => setLengthM(e.target.value)}
+                    className="sqi-input font-mono"
+                  />
+                </div>
+              </div>
+            )}
+
+            {element.element_type === 'FOUNDATION' && (
+              <div className="grid grid-cols-3 gap-3">
+                {element.subtype === 'PILE' ? (
+                  <div>
+                    <label className="block text-[11px] text-silver-400 mb-1">Diâmetro Ø (m)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={diameterM}
+                      onChange={(e) => setDiameterM(e.target.value)}
+                      className="sqi-input font-mono"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-[11px] text-silver-400 mb-1">Largura L (m)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={widthM}
+                        onChange={(e) => setWidthM(e.target.value)}
+                        className="sqi-input font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-silver-400 mb-1">Comprimento C (m)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={lengthM}
+                        onChange={(e) => setLengthM(e.target.value)}
+                        className="sqi-input font-mono"
+                      />
+                    </div>
+                  </>
+                )}
+                <div>
+                  <label className="block text-[11px] text-silver-400 mb-1">
+                    {element.subtype === 'PILE' ? 'Profundidade L (m)' : 'Altura H (m)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={heightM}
+                    onChange={(e) => setHeightM(e.target.value)}
                     className="sqi-input font-mono"
                   />
                 </div>

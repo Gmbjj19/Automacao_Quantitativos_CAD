@@ -83,6 +83,23 @@ export function GovernancePage() {
     }
   };
 
+  const parseCsvLayers = (str) =>
+    String(str || '')
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const layerMap = rules?.cad_layer_mapping || {};
+  const setLayerKey = (key, rawText) => {
+    setRules((prev) => ({
+      ...prev,
+      cad_layer_mapping: {
+        ...(prev?.cad_layer_mapping || {}),
+        [key]: parseCsvLayers(rawText),
+      },
+    }));
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -186,6 +203,132 @@ export function GovernancePage() {
               disabled={!canEditCriteria}
               onChange={(v) => setRules({ ...rules, overlap_iou_threshold: Number(v) })}
             />
+            <NumField
+              label="Fator Concreto Laje Nervurada"
+              step="0.05"
+              value={rules.slab_ribbed_concrete_factor ?? 0.65}
+              disabled={!canEditCriteria}
+              onChange={(v) => setRules({ ...rules, slab_ribbed_concrete_factor: Number(v) })}
+            />
+            <NumField
+              label="Fator Concreto Laje Treliçada / Pré-Moldada"
+              step="0.05"
+              value={rules.slab_trelicada_concrete_factor ?? 0.55}
+              disabled={!canEditCriteria}
+              onChange={(v) => setRules({ ...rules, slab_trelicada_concrete_factor: Number(v) })}
+            />
+            <div className="p-3 rounded-xl bg-graphite-950/60 border border-white/[0.06] flex flex-col justify-center gap-2.5">
+              <label className="flex items-center gap-2 text-silver-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={!canEditCriteria}
+                  checked={Boolean(rules.beam_inverted_full_side_formwork)}
+                  onChange={(e) => setRules({ ...rules, beam_inverted_full_side_formwork: e.target.checked })}
+                  className="rounded border-white/20 bg-graphite-950 text-techblue-500"
+                />
+                Fôrma lateral integral em Viga Invertida
+              </label>
+              <label className="flex items-center gap-2 text-silver-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={!canEditCriteria}
+                  checked={Boolean(rules.foundation_pile_include_formwork)}
+                  onChange={(e) => setRules({ ...rules, foundation_pile_include_formwork: e.target.checked })}
+                  className="rounded border-white/20 bg-graphite-950 text-techblue-500"
+                />
+                Contabilizar fôrma lateral em Estacas
+              </label>
+            </div>
+          </div>
+
+          {/* Optional Labeled Steel Estimation Rates */}
+          <div className="pt-4 border-t border-white/[0.06] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2.5 text-xs font-semibold text-white cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={!canEditCriteria}
+                  checked={Boolean(rules.steel_estimation_enabled)}
+                  onChange={(e) => setRules({ ...rules, steel_estimation_enabled: e.target.checked })}
+                  className="rounded border-white/20 bg-graphite-950 text-amber-500"
+                />
+                Habilitar Taxa Estimada de Aço (kg/m³) quando não houver detalhamento
+              </label>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300">
+                Sempre rotulado como ESTIMATED (nunca misturado com DETAILED)
+              </span>
+            </div>
+            {rules.steel_estimation_enabled && (
+              <div className="grid sm:grid-cols-4 gap-3">
+                <NumField
+                  label="Taxa Pilares (kg/m³)"
+                  step="1"
+                  value={rules.steel_rate_pillar_kg_m3 ?? 115}
+                  disabled={!canEditCriteria}
+                  onChange={(v) => setRules({ ...rules, steel_rate_pillar_kg_m3: Number(v) })}
+                />
+                <NumField
+                  label="Taxa Vigas (kg/m³)"
+                  step="1"
+                  value={rules.steel_rate_beam_kg_m3 ?? 95}
+                  disabled={!canEditCriteria}
+                  onChange={(v) => setRules({ ...rules, steel_rate_beam_kg_m3: Number(v) })}
+                />
+                <NumField
+                  label="Taxa Lajes / Rampas (kg/m³)"
+                  step="1"
+                  value={rules.steel_rate_slab_kg_m3 ?? 75}
+                  disabled={!canEditCriteria}
+                  onChange={(v) => setRules({ ...rules, steel_rate_slab_kg_m3: Number(v) })}
+                />
+                <NumField
+                  label="Taxa Fundações (kg/m³)"
+                  step="1"
+                  value={rules.steel_rate_foundation_kg_m3 ?? 70}
+                  disabled={!canEditCriteria}
+                  onChange={(v) => setRules({ ...rules, steel_rate_foundation_kg_m3: Number(v) })}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Organization Multi-CAD Custom Layer Mapping Template */}
+          <div className="pt-4 border-t border-white/[0.06] space-y-3">
+            <div>
+              <div className="text-xs font-display font-semibold text-white">
+                Mapeador de Layers CAD da Organização (Template Multi-CAD)
+              </div>
+              <p className="text-[11px] text-silver-400 mt-0.5">
+                Perfis nativos ativos: <span className="font-mono text-techblue-300">TQS</span>,{' '}
+                <span className="font-mono text-techblue-300">Eberick</span>,{' '}
+                <span className="font-mono text-techblue-300">CYPECAD</span> e{' '}
+                <span className="font-mono text-techblue-300">Revit</span>. Informe layers personalizados do seu escritório separados por vírgula:
+              </p>
+            </div>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {[
+                ['pillar_layers', 'Layers de Pilares', 'Ex.: CONC_PIL, P_ESTR'],
+                ['beam_layers', 'Layers de Vigas', 'Ex.: CONC_VIG, V_ESTR'],
+                ['slab_layers', 'Layers de Lajes', 'Ex.: CONC_LAJ, LAJE_CONT'],
+                ['slab_border_layers', 'Bordas / Rebaixos', 'Ex.: DEGRAU, REBAIXO'],
+                ['opening_layers', 'Furos / Aberturas', 'Ex.: SHAFT, FURO_LAJ'],
+                ['foundation_layers', 'Fundações (Blocos/Sapatas/Estacas)', 'Ex.: FUND_BL, SAPATA_01'],
+                ['rebar_layers', 'Armaduras / Quadro de Aço', 'Ex.: ACO_QUADRO, FERRO'],
+              ].map(([k, lbl, ph]) => (
+                <div key={k} className="p-3 rounded-xl bg-graphite-950/60 border border-white/[0.06]">
+                  <label className="block text-[11px] text-silver-400 mb-1.5 font-medium">{lbl}</label>
+                  <input
+                    type="text"
+                    disabled={!canEditCriteria}
+                    defaultValue={(layerMap[k] || []).join(', ')}
+                    key={`${k}-${(layerMap[k] || []).join(',')}`}
+                    onBlur={(e) => setLayerKey(k, e.target.value)}
+                    placeholder={ph}
+                    className="sqi-input font-mono text-[11px] disabled:opacity-50"
+                  />
+                </div>
+              ))}
+            </div>
           </div>
         </form>
       )}
@@ -256,7 +399,24 @@ export function GovernancePage() {
                 .join('')
                 .toUpperCase();
               const roleCls = ROLE_STYLES[m.role] || ROLE_STYLES.VIEWER;
-              return (
+              const parseCsvLayers = (str) =>
+    String(str || '')
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const layerMap = rules?.cad_layer_mapping || {};
+  const setLayerKey = (key, rawText) => {
+    setRules((prev) => ({
+      ...prev,
+      cad_layer_mapping: {
+        ...(prev?.cad_layer_mapping || {}),
+        [key]: parseCsvLayers(rawText),
+      },
+    }));
+  };
+
+  return (
                 <div
                   key={m.membership_id}
                   className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
@@ -324,6 +484,23 @@ export function GovernancePage() {
 }
 
 function NumField({ label, value, onChange, step = '1', disabled }) {
+  const parseCsvLayers = (str) =>
+    String(str || '')
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const layerMap = rules?.cad_layer_mapping || {};
+  const setLayerKey = (key, rawText) => {
+    setRules((prev) => ({
+      ...prev,
+      cad_layer_mapping: {
+        ...(prev?.cad_layer_mapping || {}),
+        [key]: parseCsvLayers(rawText),
+      },
+    }));
+  };
+
   return (
     <div className="p-3 rounded-xl bg-graphite-950/60 border border-white/[0.06]">
       <label className="block text-[11px] text-silver-400 mb-1.5 font-medium">{label}</label>

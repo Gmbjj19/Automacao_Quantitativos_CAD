@@ -91,6 +91,19 @@ def _auto_fit_columns(ws, max_width: int = 48, min_width: int = 12) -> None:
 def _format_dimensions_label(el: dict[str, Any]) -> str:
     etype = el.get("element_type", "")
     subtype = el.get("subtype", "")
+    if etype == "FOUNDATION":
+        h = el.get("height_m")
+        h_str = f" × H={h:.2f}m" if h else " × H=PEND"
+        if subtype == "PILE" and el.get("diameter_m"):
+            return f"Estaca Ø{el['diameter_m'] * 100:.0f} cm{h_str}"
+        if el.get("width_m") and el.get("length_m"):
+            lbl = "Sapata Tronco" if subtype == "FOOTING_TRUNCATED" else ("Bloco" if subtype == "PILE_CAP" else "Sapata")
+            return f"{lbl} {el['width_m'] * 100:.0f}×{el['length_m'] * 100:.0f} cm{h_str}"
+        return f"{subtype}{h_str}"
+    if etype == "SPECIAL":
+        if subtype in ("STEEL_SCHEDULE", "REBAR_DETAIL"):
+            return f"Armadura NBR 7480 ({el.get('quantity', 1)} pos.)"
+        return subtype
     if etype == "BEAM":
         w = el.get("width_m")
         h = el.get("height_m")
@@ -302,6 +315,7 @@ def generate_revision_excel(payload: dict[str, Any]) -> bytes:
         ("Vigas", "BEAM"),
         ("Lajes", "SLAB"),
         ("Lajes Rampa", "RAMP"),
+        ("Fundações", "FOUNDATION"),
     ]
     for offset_t, (label_pt, code_t) in enumerate(type_rows, start=type_hdr_row + 1):
         ws_exec.cell(row=offset_t, column=1, value=label_pt).font = Font(bold=True)
@@ -457,11 +471,30 @@ def generate_revision_excel(payload: dict[str, Any]) -> bytes:
             ws_steel.cell(row=r_idx, column=ci).border = CELL_BORDER
 
     tot_s = max(5, 5 + len(active_elements))
-    ws_steel.cell(row=tot_s, column=1, value="TOTAL AÇO").font = Font(bold=True)
+    ws_steel.cell(row=tot_s, column=1, value="TOTAL AÇO (GERAL)").font = Font(bold=True)
     ws_steel.cell(row=tot_s, column=7, value=f"=SUM(G5:G{tot_s - 1})" if active_elements else 0.0).number_format = "#,##0.00"
     for ci in range(1, 9):
         ws_steel.cell(row=tot_s, column=ci).fill = PatternFill(start_color=COLOR_TOTAL_BG, end_color=COLOR_TOTAL_BG, fill_type="solid")
         ws_steel.cell(row=tot_s, column=ci).border = TOTAL_BORDER
+
+    # Explicit breakdown: DETAILED vs ESTIMATED (zero silent mixing!)
+    ws_steel.cell(row=tot_s + 1, column=1, value="Subtotal Aço DETALHADO (NBR 7480)").font = Font(bold=True, color="166534")
+    c_sd = ws_steel.cell(
+        row=tot_s + 1,
+        column=7,
+        value=f'=SUMIF(D5:D{tot_s - 1}, "DETAILED", G5:G{tot_s - 1})' if active_elements else 0.0,
+    )
+    c_sd.number_format = "#,##0.00"
+    c_sd.font = Font(bold=True, color="166534")
+
+    ws_steel.cell(row=tot_s + 2, column=1, value="Subtotal Aço ESTIMADO (Taxa kg/m³)").font = Font(bold=True, color="92400E")
+    c_se = ws_steel.cell(
+        row=tot_s + 2,
+        column=7,
+        value=f'=SUMIF(D5:D{tot_s - 1}, "ESTIMATED", G5:G{tot_s - 1})' if active_elements else 0.0,
+    )
+    c_se.number_format = "#,##0.00"
+    c_se.font = Font(bold=True, color="92400E")
     ws_steel.freeze_panes = "A5"
     _auto_fit_columns(ws_steel)
 

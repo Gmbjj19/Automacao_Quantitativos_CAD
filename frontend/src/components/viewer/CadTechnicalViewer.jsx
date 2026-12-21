@@ -57,6 +57,13 @@ const TYPE_META = {
     bar: 'from-amber-500 via-amber-400 to-transparent',
     chip: 'bg-amber-500/15 border-amber-400/35 text-amber-300',
   },
+  FOUNDATION: {
+    label: 'Fundações',
+    singular: 'Fundação',
+    color: '#14B8A6',
+    bar: 'from-teal-500 via-teal-400 to-transparent',
+    chip: 'bg-teal-500/15 border-teal-400/35 text-teal-300',
+  },
 };
 
 const CONFIDENCE_LABELS = {
@@ -103,6 +110,13 @@ function getElementOverlayStyle(el, isSelected, isHovered) {
     return {
       fill: boost ? 'rgba(129, 140, 248, 0.36)' : 'rgba(99, 102, 241, 0.12)',
       stroke: boost ? '#C7D2FE' : '#6366F1',
+      dash: undefined,
+    };
+  }
+  if (el.element_type === 'FOUNDATION') {
+    return {
+      fill: boost ? 'rgba(20, 184, 166, 0.48)' : 'rgba(20, 184, 166, 0.22)',
+      stroke: boost ? '#5EEAD4' : '#14B8A6',
       dash: undefined,
     };
   }
@@ -159,6 +173,12 @@ function getElementBoundsAndCenter(el) {
 
 function quickDimSummary(el) {
   const d = el?.dimensions || {};
+  if (el.element_type === 'FOUNDATION') {
+    if (el.subtype === 'PILE' && d.diameter_m) {
+      return `Estaca Ø${(d.diameter_m * 100).toFixed(0)}cm • L=${d.height_m ? `${d.height_m.toFixed(1)}m` : 'PEND'}`;
+    }
+    return `${(d.width_m ? d.width_m * 100 : 0).toFixed(0)}×${(d.length_m ? d.length_m * 100 : 0).toFixed(0)}cm • H=${d.height_m ? `${d.height_m.toFixed(2)}m` : 'PEND'}`;
+  }
   if (el.element_type === 'BEAM') {
     const bw = d.width_m ? (d.width_m * 100).toFixed(0) : '?';
     const bh = d.height_m
@@ -210,6 +230,7 @@ export function CadTechnicalViewer({
     BEAM: true,
     SLAB: true,
     RAMP: true,
+    FOUNDATION: true,
   });
   const [showOverlay, setShowOverlay] = useState(true);
   const [showCadTexts, setShowCadTexts] = useState(false);
@@ -457,7 +478,7 @@ export function CadTechnicalViewer({
   }, [allFileElements, visibleTypes]);
 
   const countsByType = useMemo(() => {
-    const c = { PILLAR: 0, BEAM: 0, SLAB: 0, RAMP: 0 };
+    const c = { PILLAR: 0, BEAM: 0, SLAB: 0, RAMP: 0, FOUNDATION: 0 };
     allFileElements.forEach((e) => {
       if (c[e.element_type] !== undefined) c[e.element_type] += 1;
     });
@@ -790,6 +811,9 @@ export function CadTechnicalViewer({
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-amber-500/40 border border-amber-400 border-dashed" /> Lajes Rampa
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="h-2.5 w-2.5 rounded-sm bg-teal-500/40 border border-teal-400" /> Fundações
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-rose-500/40 border border-rose-400" /> Crítico Bloqueado
@@ -1236,6 +1260,46 @@ export function CadTechnicalViewer({
                     }
                   />
                   <RowKV k="Perímetro" v={`${(selectedElement.dimensions.perimeter_m || 0).toFixed(2)} m`} />
+                </>
+              )}
+
+              {selectedElement.element_type === 'FOUNDATION' && (
+                <>
+                  {selectedElement.subtype === 'PILE' ? (
+                    <RowKV
+                      k="Diâmetro × Comprimento"
+                      v={`Ø ${((selectedElement.dimensions.diameter_m || 0) * 100).toFixed(0)} cm × ${
+                        selectedElement.dimensions.height_m ? `${selectedElement.dimensions.height_m.toFixed(2)} m` : 'AUSENTE'
+                      }`}
+                    />
+                  ) : (
+                    <>
+                      <RowKV
+                        k="Base (L × C)"
+                        v={`${((selectedElement.dimensions.width_m || 0) * 100).toFixed(1)} × ${((selectedElement.dimensions.length_m || 0) * 100).toFixed(1)} cm`}
+                      />
+                      <RowKV
+                        k="Altura (H)"
+                        v={selectedElement.dimensions.height_m ? `${selectedElement.dimensions.height_m.toFixed(3)} m` : 'AUSENTE'}
+                      />
+                      {selectedElement.raw_metadata?.top_width_m && (
+                        <RowKV
+                          k="Topo Tronco (a2 × b2)"
+                          v={`${(selectedElement.raw_metadata.top_width_m * 100).toFixed(0)} × ${(selectedElement.raw_metadata.top_length_m * 100).toFixed(0)} cm (h0=${((selectedElement.raw_metadata.base_skirt_height_m || 0) * 100).toFixed(0)}cm)`}
+                        />
+                      )}
+                      {selectedElement.raw_metadata?.nested_piles_count > 0 && (
+                        <RowKV
+                          k="Estacas no Bloco"
+                          v={`${selectedElement.raw_metadata.nested_piles_count} un${
+                            selectedElement.raw_metadata.nested_pile_diameter_m
+                              ? ` (Ø${(selectedElement.raw_metadata.nested_pile_diameter_m * 100).toFixed(0)}cm)`
+                              : ''
+                          }`}
+                        />
+                      )}
+                    </>
+                  )}
                 </>
               )}
 

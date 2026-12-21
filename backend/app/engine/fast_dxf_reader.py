@@ -124,7 +124,10 @@ def _decode_str(raw_latin1: str, encoding: str) -> str:
     try:
         raw_bytes = raw_latin1.encode("latin-1")
         if encoding == "utf-8":
-            return raw_bytes.decode("utf-8", errors="replace")
+            try:
+                return raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw_bytes.decode("cp1252", errors="replace")
         return raw_bytes.decode(encoding, errors="replace")
     except Exception:
         return raw_latin1
@@ -446,16 +449,21 @@ def read_dxf_fast_stream(file_path: str | Path) -> FastDxfRawData | None:
                 if code == 9:
                     header_var = val.strip().upper()
                 elif header_var == "$ACADVER" and code == 1:
-                    data.acadver = val.strip()
+                    data.acadver = val.strip().upper()
+                    # Per Autodesk DXF specification, R2007 (AC1021) and newer ALWAYS use UTF-8
+                    if data.acadver >= "AC1021":
+                        encoding = "utf-8"
+                        data.codepage = "utf-8"
                 elif header_var == "$INSUNITS" and code == 70:
                     try:
                         data.insunits_code = int(val.strip())
                     except ValueError:
                         data.insunits_code = 0
                 elif header_var == "$DWGCODEPAGE" and code == 3:
-                    cp_key = val.strip().upper()
-                    encoding = _CODEPAGE_MAP.get(cp_key, "cp1252")
-                    data.codepage = encoding
+                    if data.acadver < "AC1021":
+                        cp_key = val.strip().upper()
+                        encoding = _CODEPAGE_MAP.get(cp_key, "cp1252")
+                        data.codepage = encoding
                 continue
 
             if section != "ENTITIES":

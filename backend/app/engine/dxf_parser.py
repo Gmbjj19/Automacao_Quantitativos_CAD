@@ -24,6 +24,7 @@ from ezdxf.entities import DXFEntity
 from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize
 
+from app.engine.cad_profiles import CadProfileMatch, detect_cad_profile
 from app.engine.fast_dxf_reader import FastDxfRawData, read_dxf_fast_stream
 from app.engine.units import UnitResolution, resolve_drawing_units
 
@@ -197,6 +198,7 @@ class ExtractedLeader:
 class DxfParseResult:
     preflight: dict[str, Any]
     unit_resolution: UnitResolution
+    cad_profile: CadProfileMatch = field(default_factory=lambda: detect_cad_profile(set(), is_tqs_detected=False))
     is_tqs_convention: bool = False
     detected_floor_elevation_m: float | None = None
     polygons: list[ExtractedPolygon] = field(default_factory=list)
@@ -420,6 +422,7 @@ def parse_dxf_file(
     *,
     unit_override: str | None = None,
     scale_override: float | None = None,
+    custom_layer_mapping: dict[str, Any] | None = None,
 ) -> DxfParseResult:
     """Parse a DXF file at high speed, run pre-flight engineering checks, and normalize geometry to meters."""
     from app.engine.region_segmenter import segment_drawing_regions
@@ -451,10 +454,15 @@ def parse_dxf_file(
     raw_leaders = [(h, _norm_ly(ly), pts) for h, ly, pts in raw.raw_leaders]
 
     layers_set = {_norm_ly(ly) for ly in raw.layers_set}
+    cad_profile = detect_cad_profile(
+        layers_set,
+        is_tqs_detected=is_tqs,
+        custom_layer_mapping=custom_layer_mapping,
+    )
 
     candidate_side_lengths: list[float] = []
     for _h, ly, pts, _st in raw_polygons:
-        if is_pillar_layer(ly, is_tqs):
+        if cad_profile.is_pillar_layer(ly):
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             dx, dy = max(xs) - min(xs), max(ys) - min(ys)
@@ -462,13 +470,13 @@ def parse_dxf_file(
                 candidate_side_lengths.extend([dx, dy])
 
     for _h, ly, _c, r in raw_circles:
-        if is_pillar_layer(ly, is_tqs):
+        if cad_profile.is_pillar_layer(ly):
             candidate_side_lengths.append(2.0 * r)
 
     # Reconstruct closed polygons drawn as individual LINE segments on pillar layers
     pillar_lines_by_layer: dict[str, list[LineString]] = {}
     for _handle, layer, p1, p2 in raw_lines:
-        if is_pillar_layer(layer, is_tqs):
+        if cad_profile.is_pillar_layer(layer):
             pillar_lines_by_layer.setdefault(layer, []).append(LineString([p1, p2]))
 
     reconstructed_count = 0
@@ -553,8 +561,8 @@ def parse_dxf_file(
     slab_border_segments: list[ExtractedSegment] = []
 
     for handle, layer, p1, p2 in raw_lines:
-        is_b = is_beam_layer(layer, is_tqs)
-        is_sb = is_slab_border_layer(layer, is_tqs)
+        is_b = cad_profile.is_beam_layer(layer)
+        is_sb = cad_profile.is_slab_border_layer(layer)
         if is_b or is_sb:
             s_m = (round(p1[0] * f, 5), round(p1[1] * f, 5))
             e_m = (round(p2[0] * f, 5), round(p2[1] * f, 5))
@@ -567,8 +575,8 @@ def parse_dxf_file(
                     slab_border_segments.append(seg)
 
     for handle, layer, pts in raw_open_polylines:
-        is_b = is_beam_layer(layer, is_tqs)
-        is_sb = is_slab_border_layer(layer, is_tqs)
+        is_b = cad_profile.is_beam_layer(layer)
+        is_sb = cad_profile.is_slab_border_layer(layer)
         if is_b or is_sb:
             for idx_seg, (a, b) in enumerate(zip(pts, pts[1:])):
                 s_m = (round(a[0] * f, 5), round(a[1] * f, 5))
@@ -747,7 +755,11 @@ def parse_dxf_file(
     preflight: dict[str, Any] = {
         "dxf_version": raw.acadver,
         "reader_mode": raw.reader_mode,
-        "cad_convention": "TQS_NUMERIC_LAYERS" if is_tqs else "NAMED_LAYERS",
+        "cad_convention": "TQS_NUMERIC_LAYERS" if is_tqs else cad_profile.profile_name,
+        "cad_profile": cad_profile.profile_name,
+        "cad_profile_confidence": cad_profile.confidence,
+        "cad_profile_signatures": cad_profile.matched_signatures,
+        "custom_layer_mapping_active": cad_profile.custom_mapping_active,
         "detected_floor_elevation_m": detected_elev,
         "insunits_code": raw.insunits_code,
         "detected_unit": unit_res.detected_unit,
@@ -795,6 +807,7 @@ def parse_dxf_file(
     result = DxfParseResult(
         preflight=preflight,
         unit_resolution=unit_res,
+        cad_profile=cad_profile,
         is_tqs_convention=is_tqs,
         detected_floor_elevation_m=detected_elev,
         polygons=polygons,

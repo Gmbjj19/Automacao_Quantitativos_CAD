@@ -1,12 +1,18 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
+  Crosshair,
   Edit3,
   Eye,
   EyeOff,
   Layers,
   Maximize2,
+  Search,
   ShieldAlert,
+  Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -23,60 +29,145 @@ const LAYER_COLORS = [
 ];
 
 const TYPE_META = {
-  PILLAR: { label: 'Pilares', color: '#38BDF8' },
-  BEAM: { label: 'Vigas', color: '#10B981' },
-  SLAB: { label: 'Lajes', color: '#818CF8' },
-  RAMP: { label: 'Rampas', color: '#F59E0B' },
+  PILLAR: {
+    label: 'Pilares',
+    singular: 'Pilar',
+    color: '#38BDF8',
+    bar: 'from-techblue-500 via-techblue-400 to-transparent',
+    chip: 'bg-techblue-500/15 border-techblue-400/35 text-techblue-300',
+  },
+  BEAM: {
+    label: 'Vigas',
+    singular: 'Viga',
+    color: '#10B981',
+    bar: 'from-emerald-500 via-emerald-400 to-transparent',
+    chip: 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300',
+  },
+  SLAB: {
+    label: 'Lajes',
+    singular: 'Laje',
+    color: '#818CF8',
+    bar: 'from-indigo-500 via-indigo-400 to-transparent',
+    chip: 'bg-indigo-500/15 border-indigo-400/35 text-indigo-300',
+  },
+  RAMP: {
+    label: 'Rampas',
+    singular: 'Laje Rampa',
+    color: '#F59E0B',
+    bar: 'from-amber-500 via-amber-400 to-transparent',
+    chip: 'bg-amber-500/15 border-amber-400/35 text-amber-300',
+  },
 };
 
-function getElementOverlayStyle(el, isSelected) {
+function getElementOverlayStyle(el, isSelected, isHovered) {
+  const boost = isSelected || isHovered;
   if (el.is_excluded_from_totals) {
     return {
-      fill: isSelected ? 'rgba(245, 158, 11, 0.38)' : 'rgba(245, 158, 11, 0.14)',
-      stroke: '#F59E0B',
+      fill: boost ? 'rgba(245, 158, 11, 0.38)' : 'rgba(245, 158, 11, 0.14)',
+      stroke: isSelected ? '#FDE68A' : '#F59E0B',
       dash: '0.08 0.06',
     };
   }
   if (el.validation_status === 'CRITICAL_BLOCKED') {
     return {
-      fill: isSelected ? 'rgba(244, 63, 94, 0.45)' : 'rgba(244, 63, 94, 0.22)',
-      stroke: isSelected ? '#FDA4AF' : '#F43F5E',
+      fill: boost ? 'rgba(244, 63, 94, 0.45)' : 'rgba(244, 63, 94, 0.22)',
+      stroke: boost ? '#FDA4AF' : '#F43F5E',
       dash: el.element_type === 'RAMP' ? '0.16 0.08' : undefined,
     };
   }
   if (el.validation_status === 'VALIDATED') {
     return {
-      fill: isSelected ? 'rgba(16, 185, 129, 0.45)' : 'rgba(16, 185, 129, 0.22)',
-      stroke: isSelected ? '#6EE7B7' : '#10B981',
+      fill: boost ? 'rgba(16, 185, 129, 0.45)' : 'rgba(16, 185, 129, 0.22)',
+      stroke: boost ? '#6EE7B7' : '#10B981',
       dash: el.element_type === 'RAMP' ? '0.16 0.08' : undefined,
     };
   }
   if (el.element_type === 'RAMP') {
     return {
-      fill: isSelected ? 'rgba(245, 158, 11, 0.48)' : 'rgba(245, 158, 11, 0.24)',
-      stroke: isSelected ? '#FDE68A' : '#F59E0B',
+      fill: boost ? 'rgba(245, 158, 11, 0.48)' : 'rgba(245, 158, 11, 0.24)',
+      stroke: boost ? '#FDE68A' : '#F59E0B',
       dash: '0.18 0.08',
     };
   }
   if (el.element_type === 'SLAB') {
     return {
-      fill: isSelected ? 'rgba(129, 140, 248, 0.36)' : 'rgba(99, 102, 241, 0.12)',
-      stroke: isSelected ? '#C7D2FE' : '#6366F1',
+      fill: boost ? 'rgba(129, 140, 248, 0.36)' : 'rgba(99, 102, 241, 0.12)',
+      stroke: boost ? '#C7D2FE' : '#6366F1',
       dash: undefined,
     };
   }
   if (el.element_type === 'BEAM') {
     return {
-      fill: isSelected ? 'rgba(16, 185, 129, 0.50)' : 'rgba(16, 185, 129, 0.22)',
-      stroke: isSelected ? '#6EE7B7' : '#10B981',
+      fill: boost ? 'rgba(16, 185, 129, 0.50)' : 'rgba(16, 185, 129, 0.22)',
+      stroke: boost ? '#6EE7B7' : '#10B981',
       dash: undefined,
     };
   }
   return {
-    fill: isSelected ? 'rgba(56, 189, 248, 0.50)' : 'rgba(37, 99, 235, 0.30)',
-    stroke: isSelected ? '#7DD3FC' : '#38BDF8',
+    fill: boost ? 'rgba(56, 189, 248, 0.50)' : 'rgba(37, 99, 235, 0.30)',
+    stroke: boost ? '#7DD3FC' : '#38BDF8',
     dash: undefined,
   };
+}
+
+function getElementBoundsAndCenter(el) {
+  const g = el?.geometry || {};
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const pushPt = ([x, y]) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+
+  if (g.kind === 'circle' && g.center && g.radius) {
+    minX = g.center[0] - g.radius;
+    maxX = g.center[0] + g.radius;
+    minY = g.center[1] - g.radius;
+    maxY = g.center[1] + g.radius;
+  } else if (g.kind === 'multipolygon' && g.polygons?.length) {
+    g.polygons.forEach((ring) => ring.forEach(pushPt));
+  } else if (g.points?.length) {
+    g.points.forEach(pushPt);
+  } else if (g.centroid?.length === 2) {
+    minX = g.centroid[0] - 0.5;
+    maxX = g.centroid[0] + 0.5;
+    minY = g.centroid[1] - 0.5;
+    maxY = g.centroid[1] + 0.5;
+  }
+
+  if (!Number.isFinite(minX)) return null;
+  const cx = g.centroid?.length === 2 ? g.centroid[0] : (minX + maxX) / 2;
+  const cy = g.centroid?.length === 2 ? g.centroid[1] : (minY + maxY) / 2;
+  const span = Math.max(maxX - minX, maxY - minY, 0.6);
+  return { cx, cy, span };
+}
+
+function quickDimSummary(el) {
+  const d = el?.dimensions || {};
+  if (el.element_type === 'BEAM') {
+    const bw = d.width_m ? (d.width_m * 100).toFixed(0) : '?';
+    const bh = d.height_m ? (d.height_m * 100).toFixed(0) : 'PEND';
+    return `${bw}×${bh}cm • C=${(d.length_m || 0).toFixed(2)}m`;
+  }
+  if (el.element_type === 'RAMP') {
+    const slope = el.raw_metadata?.slope_pct;
+    return `A=${(d.section_area_m2 || 0).toFixed(1)}m²${slope != null ? ` • i=${slope}%` : ''}`;
+  }
+  if (el.element_type === 'SLAB') {
+    return `A=${(d.section_area_m2 || 0).toFixed(1)}m² • h=${d.thickness_m ? `${(d.thickness_m * 100).toFixed(0)}cm` : 'PEND'}`;
+  }
+  if (el.subtype === 'CIRCULAR' && d.diameter_m) {
+    return `Ø${(d.diameter_m * 100).toFixed(0)}cm • H=${d.height_m ? `${d.height_m.toFixed(2)}m` : 'PEND'}`;
+  }
+  if (d.width_m && d.length_m) {
+    return `${(d.width_m * 100).toFixed(0)}×${(d.length_m * 100).toFixed(0)}cm • H=${d.height_m ? `${d.height_m.toFixed(2)}m` : 'PEND'}`;
+  }
+  return `A=${(d.section_area_m2 || 0).toFixed(3)}m²`;
 }
 
 export function CadTechnicalViewer({
@@ -94,6 +185,8 @@ export function CadTechnicalViewer({
   validatingId,
 }) {
   const svgRef = useRef(null);
+  const lastLocalClickIdRef = useRef(null);
+
   const [hiddenLayers, setHiddenLayers] = useState({});
   const [visibleTypes, setVisibleTypes] = useState({
     PILLAR: true,
@@ -105,6 +198,12 @@ export function CadTechnicalViewer({
   const [showCadTexts, setShowCadTexts] = useState(false);
   const [showLayerPanel, setShowLayerPanel] = useState(true);
   const [cursorCoords, setCursorCoords] = useState(null);
+  const [hoveredElementId, setHoveredElementId] = useState(null);
+  const [copiedMemoryId, setCopiedMemoryId] = useState(null);
+
+  // Quick element jump search
+  const [jumpQuery, setJumpQuery] = useState('');
+  const [jumpOpen, setJumpOpen] = useState(false);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -118,6 +217,7 @@ export function CadTechnicalViewer({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setHiddenLayers({});
+    setHoveredElementId(null);
   }, [selectedFileId]);
 
   const baseView = useMemo(() => {
@@ -132,6 +232,47 @@ export function CadTechnicalViewer({
     };
   }, [bounds]);
 
+  const focusCameraOnElement = useCallback(
+    (el) => {
+      if (!el) return;
+      const box = getElementBoundsAndCenter(el);
+      if (!box) return;
+      const fitRatio = Math.min(baseView.w, baseView.h) / Math.max(box.span * 3.2, 2.5);
+      const targetZoom = Math.max(1.6, Math.min(11, fitRatio));
+      const baseCx = baseView.x + baseView.w / 2;
+      const baseCy = baseView.y + baseView.h / 2;
+      setZoom(targetZoom);
+      setPan({
+        x: baseCx - box.cx,
+        y: baseCy + box.cy,
+      });
+    },
+    [baseView]
+  );
+
+  // All elements belonging to current file
+  const allFileElements = useMemo(
+    () => elements.filter((e) => !selectedFileId || e.origin?.source_file_id === selectedFileId),
+    [elements, selectedFileId]
+  );
+
+  // Auto-focus camera when selectedElementId changes externally (e.g. jumped from Quantities Table or Audit Panel)
+  useEffect(() => {
+    if (!selectedElementId || !geom) return;
+    if (lastLocalClickIdRef.current === selectedElementId) {
+      lastLocalClickIdRef.current = null;
+      return;
+    }
+    const target = allFileElements.find((e) => e.id === selectedElementId);
+    if (target) {
+      if (visibleTypes[target.element_type] === false) {
+        setVisibleTypes((prev) => ({ ...prev, [target.element_type]: true }));
+      }
+      setShowOverlay(true);
+      focusCameraOnElement(target);
+    }
+  }, [selectedElementId, geom, allFileElements, focusCameraOnElement]);
+
   const currentViewBox = useMemo(() => {
     const vw = baseView.w / zoom;
     const vh = baseView.h / zoom;
@@ -145,28 +286,41 @@ export function CadTechnicalViewer({
     return Math.max(0.006, base / Math.sqrt(zoom));
   }, [baseView, zoom]);
 
-  // Render order: Slabs -> Ramps -> Beams -> Pillars (so smaller elements stay clickable on top!)
+  // Render order: Slabs -> Ramps -> Beams -> Pillars (smaller elements stay clickable on top)
   const fileElements = useMemo(() => {
     const zOrder = { SLAB: 0, RAMP: 1, BEAM: 2, PILLAR: 3 };
-    return elements
-      .filter((e) => !selectedFileId || e.origin?.source_file_id === selectedFileId)
+    return allFileElements
       .filter((e) => visibleTypes[e.element_type] !== false)
       .sort((a, b) => (zOrder[a.element_type] ?? 4) - (zOrder[b.element_type] ?? 4));
-  }, [elements, selectedFileId, visibleTypes]);
+  }, [allFileElements, visibleTypes]);
 
   const countsByType = useMemo(() => {
     const c = { PILLAR: 0, BEAM: 0, SLAB: 0, RAMP: 0 };
-    elements
-      .filter((e) => !selectedFileId || e.origin?.source_file_id === selectedFileId)
-      .forEach((e) => {
-        if (c[e.element_type] !== undefined) c[e.element_type] += 1;
-      });
+    allFileElements.forEach((e) => {
+      if (c[e.element_type] !== undefined) c[e.element_type] += 1;
+    });
     return c;
-  }, [elements, selectedFileId]);
+  }, [allFileElements]);
+
+  const jumpMatches = useMemo(() => {
+    const q = jumpQuery.trim().toLowerCase();
+    if (!q) return [];
+    return allFileElements
+      .filter((el) => {
+        const hay = `${el.tag || ''} ${el.element_type} ${el.subtype} ${el.origin?.source_handle || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 8);
+  }, [allFileElements, jumpQuery]);
 
   const selectedElement = useMemo(
     () => elements.find((e) => e.id === selectedElementId) || null,
     [elements, selectedElementId]
+  );
+
+  const hoveredElement = useMemo(
+    () => (hoveredElementId ? allFileElements.find((e) => e.id === hoveredElementId) || null : null),
+    [allFileElements, hoveredElementId]
   );
 
   const handleWheel = (e) => {
@@ -217,13 +371,35 @@ export function CadTechnicalViewer({
     setVisibleTypes((prev) => ({ ...prev, [typeKey]: !prev[typeKey] }));
   };
 
+  const handleJumpSelect = (el) => {
+    if (visibleTypes[el.element_type] === false) {
+      setVisibleTypes((prev) => ({ ...prev, [el.element_type]: true }));
+    }
+    setShowOverlay(true);
+    lastLocalClickIdRef.current = null;
+    onSelectElement(el.id);
+    focusCameraOnElement(el);
+    setJumpQuery('');
+    setJumpOpen(false);
+  };
+
+  const handleCopyFormula = async (mem) => {
+    try {
+      await navigator.clipboard.writeText(`${mem.metric_type}: ${mem.formula_expression} = ${mem.final_result} ${mem.unit}`);
+      setCopiedMemoryId(mem.id);
+      setTimeout(() => setCopiedMemoryId((cur) => (cur === mem.id ? null : cur)), 1600);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
   const layerColorMap = useMemo(() => {
     const map = {};
     (geom?.layers || []).forEach((l, i) => {
       const u = l.toUpperCase();
-      if (u.includes('PILAR') || ['2', '02', '3', '4'].includes(l)) map[l] = '#60A5FA';
-      else if (u.includes('VIGA') || l === '1') map[l] = '#34D399';
-      else if (u.includes('LAJE') || ['64', '66'].includes(l)) map[l] = '#818CF8';
+      if (u.includes('PILAR') || ['2', '02', '3', '03', '4', '04'].includes(l)) map[l] = '#60A5FA';
+      else if (u.includes('VIGA') || ['1', '01'].includes(l)) map[l] = '#34D399';
+      else if (u.includes('LAJE') || ['18', '64', '66'].includes(l)) map[l] = '#818CF8';
       else if (u.includes('EIXO')) map[l] = '#334155';
       else map[l] = LAYER_COLORS[i % LAYER_COLORS.length];
     });
@@ -232,26 +408,34 @@ export function CadTechnicalViewer({
 
   if (!files || files.length === 0) {
     return (
-      <div className="rounded-xl border border-graphite-700/80 bg-graphite-900 p-12 text-center">
-        <p className="text-sm font-medium text-silver-200">Nenhuma prancha DXF/DWG processada nesta revisão</p>
-        <p className="text-xs text-silver-400 mt-1">
-          Vá até a aba <span className="text-techblue-400 font-medium">Central de Importação</span> para enviar um arquivo <span className="font-mono">.dxf</span> ou <span className="font-mono">.dwg</span>.
+      <div className="sqi-card p-12 text-center">
+        <div className="h-12 w-12 rounded-2xl bg-techblue-500/15 border border-techblue-400/25 text-techblue-300 flex items-center justify-center mx-auto mb-4">
+          <Layers className="h-6 w-6" />
+        </div>
+        <p className="text-sm font-display font-semibold text-white">
+          Nenhuma prancha DXF/DWG processada nesta revisão
+        </p>
+        <p className="text-xs text-silver-400 mt-1.5">
+          Vá até a aba <span className="text-techblue-300 font-semibold">Central de Importação</span> para enviar um arquivo{' '}
+          <span className="font-mono text-techblue-300">.dxf</span> ou <span className="font-mono text-techblue-300">.dwg</span>.
         </p>
       </div>
     );
   }
 
+  const selTypeMeta = selectedElement ? TYPE_META[selectedElement.element_type] || TYPE_META.PILLAR : null;
+
   return (
     <div className="grid lg:grid-cols-12 gap-4">
       {/* Main CAD Canvas */}
-      <div className="lg:col-span-8 flex flex-col rounded-xl border border-graphite-700/80 bg-graphite-900 overflow-hidden">
-        {/* Toolbar */}
-        <div className="px-4 py-2.5 border-b border-graphite-700/70 bg-graphite-850 flex flex-wrap items-center justify-between gap-2">
+      <div className="lg:col-span-8 flex flex-col sqi-card overflow-hidden">
+        {/* Top Engineering Toolbar */}
+        <div className="px-4 py-3 border-b border-white/[0.06] bg-graphite-900/95 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedFileId || ''}
               onChange={(e) => onSelectFile(e.target.value)}
-              className="bg-graphite-950 border border-graphite-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-silver-100 focus:outline-none focus:border-techblue-500 max-w-[240px]"
+              className="bg-graphite-950/90 border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-silver-100 focus:outline-none focus:border-techblue-400/70 max-w-[235px]"
             >
               {files.map((f) => (
                 <option key={f.id} value={f.id}>
@@ -260,73 +444,135 @@ export function CadTechnicalViewer({
               ))}
             </select>
 
-            {/* Structural Type Quick Filter Pills */}
-            <div className="flex items-center gap-1">
+            {/* Quick Element Jump Search */}
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-silver-500 absolute left-2.5 top-2 pointer-events-none" />
+              <input
+                value={jumpQuery}
+                onFocus={() => setJumpOpen(true)}
+                onBlur={() => setTimeout(() => setJumpOpen(false), 160)}
+                onChange={(e) => {
+                  setJumpQuery(e.target.value);
+                  setJumpOpen(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && jumpMatches.length > 0) {
+                    e.preventDefault();
+                    handleJumpSelect(jumpMatches[0]);
+                  }
+                  if (e.key === 'Escape') {
+                    setJumpQuery('');
+                    setJumpOpen(false);
+                  }
+                }}
+                placeholder="Ir para P01, V19, L44..."
+                className="w-44 focus:w-52 transition-all pl-8 pr-7 py-1.5 rounded-xl bg-graphite-950/90 border border-white/[0.09] text-xs font-mono text-white placeholder:text-silver-500 focus:outline-none focus:border-techblue-400/70"
+              />
+              {jumpQuery && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setJumpQuery('');
+                  }}
+                  className="absolute right-2 top-2 text-silver-500 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              {jumpOpen && jumpQuery.trim().length > 0 && (
+                <div className="absolute left-0 top-full mt-1.5 w-64 rounded-xl border border-white/[0.1] bg-graphite-900/95 backdrop-blur-xl shadow-surface z-30 overflow-hidden">
+                  {jumpMatches.length === 0 ? (
+                    <div className="px-3 py-2.5 text-[11px] text-silver-500">
+                      Nenhum elemento encontrado nesta prancha.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.05]">
+                      {jumpMatches.map((m) => {
+                        const meta = TYPE_META[m.element_type] || TYPE_META.PILLAR;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleJumpSelect(m);
+                            }}
+                            className="w-full px-3 py-2 text-left hover:bg-white/[0.05] flex items-center justify-between gap-2 transition-colors"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="h-2 w-2 rounded-full shrink-0"
+                                style={{ backgroundColor: meta.color }}
+                              />
+                              <span className="font-mono text-xs font-semibold text-white truncate">
+                                {m.tag || `#${m.origin?.source_handle}`}
+                              </span>
+                              <span className="text-[10px] text-silver-500 truncate">{meta.singular}</span>
+                            </div>
+                            <span className="font-mono text-[10px] text-techblue-300 tabular-nums shrink-0">
+                              {m.quantities?.concrete_volume_m3 != null
+                                ? `${m.quantities.concrete_volume_m3.toFixed(2)} m³`
+                                : 'PEND'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right Controls: Type Toggles + Overlay + Layers */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center gap-1 p-0.5 rounded-xl bg-graphite-950/90 border border-white/[0.07]">
               {Object.entries(TYPE_META).map(([key, meta]) => {
                 const active = visibleTypes[key];
                 return (
                   <button
                     key={key}
                     onClick={() => toggleType(key)}
-                    className={`px-2 py-1 rounded text-[11px] font-medium border flex items-center gap-1.5 transition-colors ${
+                    className={`px-2 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-all ${
                       active
-                        ? 'bg-graphite-950 border-graphite-600 text-white'
-                        : 'bg-graphite-950/40 border-graphite-800 text-silver-500'
+                        ? 'bg-white/[0.08] text-white'
+                        : 'text-silver-500 hover:text-silver-300'
                     }`}
                   >
                     <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: active ? meta.color : '#334155' }}
+                      className="h-2 w-2 rounded-full transition-opacity"
+                      style={{
+                        backgroundColor: active ? meta.color : '#334155',
+                        boxShadow: active ? `0 0 8px ${meta.color}` : 'none',
+                      }}
                     />
                     {meta.label}
-                    <span className="font-mono text-[10px] text-silver-400">{countsByType[key]}</span>
+                    <span className="font-mono text-[10px] text-silver-400 tabular-nums">
+                      {countsByType[key]}
+                    </span>
                   </button>
                 );
               })}
             </div>
-          </div>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => setZoom((z) => Math.min(25, z * 1.25))}
-              title="Aumentar zoom"
-              className="p-1.5 rounded bg-graphite-950 hover:bg-graphite-800 border border-graphite-700 text-silver-200"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => setZoom((z) => Math.max(0.4, z * 0.8))}
-              title="Diminuir zoom"
-              className="p-1.5 rounded bg-graphite-950 hover:bg-graphite-800 border border-graphite-700 text-silver-200"
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => {
-                setZoom(1);
-                setPan({ x: 0, y: 0 });
-              }}
-              title="Enquadrar prancha"
-              className="p-1.5 rounded bg-graphite-950 hover:bg-graphite-800 border border-graphite-700 text-silver-200"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
             <button
               onClick={() => setShowOverlay((v) => !v)}
-              className={`px-2.5 py-1 rounded text-[11px] font-medium border ${
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-colors ${
                 showOverlay
-                  ? 'bg-techblue-500/20 border-techblue-500/50 text-techblue-400'
-                  : 'bg-graphite-950 border-graphite-700 text-silver-400'
+                  ? 'bg-techblue-500/15 border-techblue-400/40 text-techblue-300'
+                  : 'bg-white/[0.03] border-white/[0.08] text-silver-400 hover:text-white'
               }`}
             >
               Sobreposição
             </button>
             <button
               onClick={() => setShowLayerPanel((v) => !v)}
-              className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1 ${
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium border flex items-center gap-1.5 transition-colors ${
                 showLayerPanel
-                  ? 'bg-graphite-800 border-graphite-600 text-white'
-                  : 'bg-graphite-950 border-graphite-700 text-silver-400'
+                  ? 'bg-white/[0.09] border-white/[0.15] text-white'
+                  : 'bg-white/[0.03] border-white/[0.08] text-silver-400 hover:text-white'
               }`}
             >
               <Layers className="h-3.5 w-3.5" /> Camadas
@@ -335,10 +581,10 @@ export function CadTechnicalViewer({
         </div>
 
         {/* Viewport + Layer Drawer */}
-        <div className="relative flex-1 min-h-[560px] flex cad-grid-bg">
+        <div className="relative flex-1 min-h-[600px] flex cad-grid-bg">
           {showLayerPanel && geom?.layers?.length > 0 && (
-            <div className="w-48 shrink-0 border-r border-graphite-700/70 bg-graphite-900/95 p-3 overflow-y-auto max-h-[560px]">
-              <div className="text-[10px] uppercase tracking-wider font-semibold text-silver-400 mb-2">
+            <div className="w-48 shrink-0 border-r border-white/[0.06] bg-graphite-900/95 backdrop-blur-md p-3 overflow-y-auto max-h-[600px]">
+              <div className="text-[10px] uppercase tracking-widest font-semibold text-silver-500 mb-2.5 px-1">
                 Camadas DXF ({geom.layers.length})
               </div>
               <div className="space-y-1">
@@ -348,50 +594,58 @@ export function CadTechnicalViewer({
                     <button
                       key={layer}
                       onClick={() => toggleLayer(layer)}
-                      className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-[11px] font-mono transition-colors ${
+                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-mono transition-colors ${
                         hidden
-                          ? 'text-silver-500 bg-graphite-950/40'
-                          : 'text-silver-200 bg-graphite-850 hover:bg-graphite-800'
+                          ? 'text-silver-500 bg-transparent hover:bg-white/[0.02]'
+                          : 'text-silver-200 bg-white/[0.04] hover:bg-white/[0.07]'
                       }`}
                     >
-                      <span className="flex items-center gap-1.5 truncate">
+                      <span className="flex items-center gap-2 truncate">
                         <span
                           className="h-2 w-2 rounded-full shrink-0"
                           style={{ backgroundColor: hidden ? '#334155' : layerColorMap[layer] }}
                         />
                         <span className="truncate">{layer}</span>
                       </span>
-                      {hidden ? <EyeOff className="h-3 w-3 shrink-0" /> : <Eye className="h-3 w-3 shrink-0" />}
+                      {hidden ? (
+                        <EyeOff className="h-3 w-3 shrink-0 opacity-60" />
+                      ) : (
+                        <Eye className="h-3 w-3 shrink-0 text-silver-400" />
+                      )}
                     </button>
                   );
                 })}
               </div>
-              <div className="mt-4 pt-3 border-t border-graphite-700/70">
-                <label className="flex items-center gap-2 text-[11px] text-silver-300 cursor-pointer">
+
+              <div className="mt-4 pt-3 border-t border-white/[0.06]">
+                <label className="flex items-center gap-2 text-[11px] text-silver-300 cursor-pointer select-none px-1">
                   <input
                     type="checkbox"
                     checked={showCadTexts}
                     onChange={(e) => setShowCadTexts(e.target.checked)}
-                    className="rounded border-graphite-600 bg-graphite-950"
+                    className="rounded border-white/20 bg-graphite-950 text-techblue-500 focus:ring-0"
                   />
                   Textos CAD originais
                 </label>
               </div>
-              <div className="mt-4 pt-3 border-t border-graphite-700/70 space-y-1.5 text-[10px] text-silver-400">
-                <div className="font-semibold uppercase text-silver-500">Legenda Estrutural</div>
-                <div className="flex items-center gap-1.5">
+
+              <div className="mt-4 pt-3 border-t border-white/[0.06] space-y-1.5 text-[10px] text-silver-400 px-1">
+                <div className="font-semibold uppercase tracking-wider text-silver-500">
+                  Legenda Estrutural
+                </div>
+                <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-techblue-500/40 border border-techblue-400" /> Pilares
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500/40 border border-emerald-400" /> Vigas
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-indigo-500/30 border border-indigo-400" /> Lajes
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-amber-500/40 border border-amber-400 border-dashed" /> Lajes Rampa
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   <span className="h-2.5 w-2.5 rounded-sm bg-rose-500/40 border border-rose-400" /> Crítico Bloqueado
                 </div>
               </div>
@@ -407,8 +661,11 @@ export function CadTechnicalViewer({
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseUp}
-              className={`w-full h-[560px] select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+              onMouseLeave={() => {
+                handleMouseUp();
+                setHoveredElementId(null);
+              }}
+              className={`w-full h-[600px] select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
             >
               {/* CAD Lines */}
               {(geom?.lines || []).map((ln, idx) =>
@@ -464,7 +721,7 @@ export function CadTechnicalViewer({
                       x={t.x}
                       y={-t.y}
                       fill="#94A3B8"
-                      fontSize={Math.max(0.14, Math.min(0.30, t.height_m || 0.18))}
+                      fontSize={Math.max(0.14, Math.min(0.3, t.height_m || 0.18))}
                       fontFamily="JetBrains Mono, monospace"
                     >
                       {t.text}
@@ -472,11 +729,12 @@ export function CadTechnicalViewer({
                   )
                 )}
 
-              {/* Semantic Recognized Elements Overlay (Slabs -> Ramps -> Beams -> Pillars) */}
+              {/* Semantic Recognized Elements Overlay */}
               {showOverlay &&
                 fileElements.map((el) => {
                   const isSelected = el.id === selectedElementId;
-                  const style = getElementOverlayStyle(el, isSelected);
+                  const isHovered = el.id === hoveredElementId;
+                  const style = getElementOverlayStyle(el, isSelected, isHovered);
                   const g = el.geometry || {};
                   const centroid = g.centroid || [0, 0];
                   const labelText =
@@ -487,8 +745,11 @@ export function CadTechnicalViewer({
                   return (
                     <g
                       key={el.id}
+                      onMouseEnter={() => setHoveredElementId(el.id)}
+                      onMouseLeave={() => setHoveredElementId((cur) => (cur === el.id ? null : cur))}
                       onClick={(e) => {
                         e.stopPropagation();
+                        lastLocalClickIdRef.current = el.id;
                         onSelectElement(el.id);
                       }}
                       className="cursor-pointer"
@@ -500,7 +761,7 @@ export function CadTechnicalViewer({
                           r={g.radius}
                           fill={style.fill}
                           stroke={style.stroke}
-                          strokeWidth={isSelected ? strokeUnit * 3.4 : strokeUnit * 1.8}
+                          strokeWidth={isSelected ? strokeUnit * 3.5 : isHovered ? strokeUnit * 2.6 : strokeUnit * 1.8}
                           strokeDasharray={style.dash}
                         />
                       ) : g.kind === 'multipolygon' && g.polygons?.length ? (
@@ -510,7 +771,7 @@ export function CadTechnicalViewer({
                             points={ring.map(([x, y]) => `${x},${-y}`).join(' ')}
                             fill={style.fill}
                             stroke={style.stroke}
-                            strokeWidth={isSelected ? strokeUnit * 3.2 : strokeUnit * 1.5}
+                            strokeWidth={isSelected ? strokeUnit * 3.4 : isHovered ? strokeUnit * 2.4 : strokeUnit * 1.5}
                             strokeDasharray={style.dash}
                           />
                         ))
@@ -521,7 +782,9 @@ export function CadTechnicalViewer({
                           stroke={style.stroke}
                           strokeWidth={
                             isSelected
-                              ? strokeUnit * 3.4
+                              ? strokeUnit * 3.5
+                              : isHovered
+                              ? strokeUnit * 2.6
                               : el.element_type === 'SLAB'
                               ? strokeUnit * 1.2
                               : strokeUnit * 2.0
@@ -534,21 +797,27 @@ export function CadTechnicalViewer({
                         <circle
                           cx={centroid[0]}
                           cy={-centroid[1]}
-                          r={Math.max(0.42, strokeUnit * 16)}
+                          r={Math.max(0.45, strokeUnit * 18)}
                           fill="none"
                           stroke="#38BDF8"
-                          strokeWidth={strokeUnit * 1.6}
-                          strokeDasharray={`${strokeUnit * 4} ${strokeUnit * 3}`}
+                          strokeWidth={strokeUnit * 1.8}
+                          strokeDasharray={`${strokeUnit * 4.5} ${strokeUnit * 3}`}
                         />
                       )}
 
-                      {(el.element_type !== 'BEAM' || isSelected || zoom >= 2.2) && (
+                      {(el.element_type !== 'BEAM' || isSelected || isHovered || zoom >= 2.2) && (
                         <text
                           x={centroid[0]}
                           y={-centroid[1]}
                           textAnchor="middle"
                           dominantBaseline="central"
-                          fill={el.element_type === 'SLAB' ? '#C7D2FE' : el.element_type === 'RAMP' ? '#FDE68A' : '#FFFFFF'}
+                          fill={
+                            el.element_type === 'SLAB'
+                              ? '#C7D2FE'
+                              : el.element_type === 'RAMP'
+                              ? '#FDE68A'
+                              : '#FFFFFF'
+                          }
                           fontSize={
                             el.element_type === 'SLAB' || el.element_type === 'RAMP'
                               ? Math.max(0.24, strokeUnit * 9.5)
@@ -566,83 +835,208 @@ export function CadTechnicalViewer({
                 })}
             </svg>
 
-            {/* Bottom Coordinate HUD */}
-            <div className="absolute bottom-3 left-3 px-3 py-1.5 rounded-md bg-graphite-950/90 border border-graphite-700/80 text-[11px] font-mono text-silver-300 flex items-center gap-4">
-              <span>Zoom: {(zoom * 100).toFixed(0)}%</span>
-              <span>Unidade: {viewerData?.effective_unit || '-'}</span>
+            {/* Floating Hover Element HUD (Top-Right) */}
+            {hoveredElement && (
+              <div className="pointer-events-none absolute top-3 right-3 px-3.5 py-2.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.12] shadow-surface text-xs max-w-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: (TYPE_META[hoveredElement.element_type] || TYPE_META.PILLAR).color }}
+                    />
+                    <span className="font-mono font-bold text-white">
+                      {hoveredElement.tag || `#${hoveredElement.origin?.source_handle}`}
+                    </span>
+                    <span className="text-[10px] text-silver-400">
+                      {(TYPE_META[hoveredElement.element_type] || TYPE_META.PILLAR).singular}
+                    </span>
+                  </div>
+                  <StatusBadge value={hoveredElement.validation_status} />
+                </div>
+                <div className="mt-1.5 font-mono text-[11px] text-silver-300">
+                  {quickDimSummary(hoveredElement)}
+                </div>
+                <div className="mt-1.5 pt-1.5 border-t border-white/[0.06] flex items-center gap-3 font-mono text-[11px] tabular-nums">
+                  <span className="text-techblue-300 font-semibold">
+                    {hoveredElement.quantities?.concrete_volume_m3 != null
+                      ? `${hoveredElement.quantities.concrete_volume_m3.toFixed(3)} m³`
+                      : 'Concreto PEND'}
+                  </span>
+                  <span className="text-silver-300">
+                    {hoveredElement.quantities?.formwork_area_m2 != null
+                      ? `${hoveredElement.quantities.formwork_area_m2.toFixed(2)} m²`
+                      : 'Fôrma PEND'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Floating Bottom-Left Coordinate HUD */}
+            <div className="absolute bottom-3 left-3 px-3.5 py-1.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] text-[11px] font-mono text-silver-300 flex flex-wrap items-center gap-x-4 gap-y-1 shadow-card">
+              <span className="text-techblue-300 font-semibold tabular-nums">
+                {(zoom * 100).toFixed(0)}%
+              </span>
+              <span>Unid: {viewerData?.effective_unit || '-'}</span>
               <span>Visíveis: {fileElements.length}</span>
               {cursorCoords && (
-                <span>
-                  X: {cursorCoords.x.toFixed(2)} m | Y: {cursorCoords.y.toFixed(2)} m
+                <span className="tabular-nums text-silver-400">
+                  X: <span className="text-silver-200">{cursorCoords.x.toFixed(2)}</span> m | Y:{' '}
+                  <span className="text-silver-200">{cursorCoords.y.toFixed(2)}</span> m
                 </span>
               )}
+            </div>
+
+            {/* Floating Bottom-Right Camera Controls Pill */}
+            <div className="absolute bottom-3 right-3 p-1 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] shadow-card flex items-center gap-1">
+              <button
+                onClick={() => setZoom((z) => Math.min(25, z * 1.3))}
+                title="Aumentar zoom"
+                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
+              >
+                <ZoomIn className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => setZoom((z) => Math.max(0.4, z * 0.77))}
+                title="Diminuir zoom"
+                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
+              >
+                <ZoomOut className="h-4 w-4" />
+              </button>
+              <div className="w-px h-4 bg-white/[0.08] mx-0.5" />
+              {selectedElement && (
+                <button
+                  onClick={() => focusCameraOnElement(selectedElement)}
+                  title="Focar elemento selecionado"
+                  className="p-1.5 rounded-lg hover:bg-techblue-500/20 text-techblue-300 transition-colors"
+                >
+                  <Crosshair className="h-4 w-4" />
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                }}
+                title="Enquadrar toda a prancha"
+                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
+              >
+                <Maximize2 className="h-4 w-4" />
+              </button>
             </div>
           </div>
         </div>
       </div>
 
       {/* Right Inspector & Auditable Calculation Memory */}
-      <div className="lg:col-span-4 rounded-xl border border-graphite-700/80 bg-graphite-900 flex flex-col max-h-[620px] overflow-hidden">
-        <div className="px-4 py-3 border-b border-graphite-700/70 bg-graphite-850 flex items-center justify-between">
-          <div>
-            <div className="text-[10px] uppercase tracking-wider text-techblue-400 font-semibold">
+      <div className="lg:col-span-4 sqi-card relative flex flex-col max-h-[662px] overflow-hidden">
+        {selTypeMeta && (
+          <div className={`absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r ${selTypeMeta.bar}`} />
+        )}
+
+        <div className="px-4 py-3.5 border-b border-white/[0.06] bg-graphite-900/95 flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[10px] uppercase tracking-widest text-techblue-400 font-semibold flex items-center gap-1.5">
+              <Sparkles className="h-3 w-3" />
               Inspeção & Memória de Cálculo
             </div>
-            <div className="text-sm font-semibold text-white">
-              {selectedElement
-                ? `${selectedElement.tag || 'Sem Tag'} (${TYPE_META[selectedElement.element_type]?.label || selectedElement.element_type})`
-                : 'Selecione um Elemento na Prancha'}
+            <div className="text-sm font-display font-bold text-white mt-0.5 flex items-center gap-2 truncate">
+              {selectedElement ? (
+                <>
+                  <span className="font-mono">{selectedElement.tag || 'Sem Tag'}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold border ${
+                      selTypeMeta?.chip || ''
+                    }`}
+                  >
+                    {selTypeMeta?.singular || selectedElement.element_type}
+                  </span>
+                </>
+              ) : (
+                'Selecione um Elemento'
+              )}
             </div>
           </div>
-          {selectedElement && <StatusBadge value={selectedElement.validation_status} />}
+          {selectedElement && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => focusCameraOnElement(selectedElement)}
+                title="Centralizar elemento na prancha"
+                className="p-1.5 rounded-lg bg-white/[0.04] hover:bg-techblue-500/20 border border-white/[0.08] text-techblue-300 transition-colors"
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+              </button>
+              <StatusBadge value={selectedElement.validation_status} />
+            </div>
+          )}
         </div>
 
         {!selectedElement ? (
-          <div className="p-6 text-xs text-silver-400 space-y-2">
-            <p>Clique diretamente sobre qualquer <strong>Pilar, Viga, Laje ou Laje Rampa</strong> na prancha para inspecionar:</p>
-            <ul className="list-disc pl-4 space-y-1 text-silver-500">
-              <li>Identificação, tipologia e geometria medida em metros</li>
-              <li>Inclinação real (i%) e fator √(1+i²) nas Lajes Rampa</li>
-              <li>Descontos laterais de lajes nas Vigas e aberturas nas Lajes</li>
-              <li>Volume de concreto (m³), área de fôrma (m²) e aço (kg)</li>
-              <li>Origem exata (Arquivo, Layer e Handle DXF) e Memória de Cálculo</li>
-            </ul>
+          <div className="p-6 text-xs text-silver-400 space-y-4 flex-1 flex flex-col justify-center">
+            <div className="p-4 rounded-xl bg-graphite-950/70 border border-white/[0.06] space-y-2.5">
+              <p className="text-silver-200 font-medium">
+                Clique sobre qualquer <span className="text-techblue-300">Pilar</span>,{' '}
+                <span className="text-emerald-300">Viga</span>, <span className="text-indigo-300">Laje</span> ou{' '}
+                <span className="text-amber-300">Laje Rampa</span> na prancha (ou use a busca rápida acima):
+              </p>
+              <ul className="space-y-1.5 text-[11px] text-silver-400">
+                <li className="flex items-start gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-techblue-400 mt-1.5 shrink-0" />
+                  Identificação, tipologia e geometria medida em metros
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400 mt-1.5 shrink-0" />
+                  Declividade real (i%) e fator √(1+i²) nas Lajes Rampa
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 mt-1.5 shrink-0" />
+                  Descontos laterais assimétricos de lajes nas Vigas e furos nas Lajes
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="h-1.5 w-1.5 rounded-full bg-indigo-400 mt-1.5 shrink-0" />
+                  Origem exata (Arquivo, Layer e Handle DXF) e Memória Determinística
+                </li>
+              </ul>
+            </div>
           </div>
         ) : (
           <div className="p-4 space-y-4 overflow-y-auto flex-1 text-xs">
+            {/* Key Metric Trio */}
             <div className="grid grid-cols-3 gap-2">
-              <div className="p-2.5 rounded-lg bg-graphite-950 border border-graphite-700/70">
-                <div className="text-[10px] text-silver-500">Concreto</div>
-                <div className="text-sm font-mono font-semibold text-techblue-400 mt-0.5 tabular-nums">
+              <div className="p-2.5 rounded-xl bg-graphite-950/90 border border-white/[0.07]">
+                <div className="text-[10px] uppercase tracking-wider text-silver-500 font-semibold">Concreto</div>
+                <div className="text-sm font-mono font-bold text-techblue-300 mt-1 tabular-nums">
                   {selectedElement.quantities.concrete_volume_m3 !== null
                     ? `${selectedElement.quantities.concrete_volume_m3.toFixed(4)} m³`
                     : 'Bloqueado'}
                 </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-graphite-950 border border-graphite-700/70">
-                <div className="text-[10px] text-silver-500">Fôrma</div>
-                <div className="text-sm font-mono font-semibold text-silver-100 mt-0.5 tabular-nums">
+              <div className="p-2.5 rounded-xl bg-graphite-950/90 border border-white/[0.07]">
+                <div className="text-[10px] uppercase tracking-wider text-silver-500 font-semibold">Fôrma</div>
+                <div className="text-sm font-mono font-bold text-silver-100 mt-1 tabular-nums">
                   {selectedElement.quantities.formwork_area_m2 !== null
                     ? `${selectedElement.quantities.formwork_area_m2.toFixed(4)} m²`
                     : 'Bloqueado'}
                 </div>
               </div>
-              <div className="p-2.5 rounded-lg bg-graphite-950 border border-graphite-700/70">
-                <div className="text-[10px] text-silver-500">Aço ({selectedElement.quantities.steel_source})</div>
-                <div className="text-sm font-mono font-semibold text-silver-300 mt-0.5 tabular-nums">
+              <div className="p-2.5 rounded-xl bg-graphite-950/90 border border-white/[0.07]">
+                <div className="text-[10px] uppercase tracking-wider text-silver-500 font-semibold truncate">
+                  Aço ({selectedElement.quantities.steel_source})
+                </div>
+                <div className="text-sm font-mono font-bold text-silver-300 mt-1 tabular-nums">
                   {(selectedElement.quantities.steel_weight_kg || 0).toFixed(2)} kg
                 </div>
               </div>
             </div>
 
             {selectedElement.is_excluded_from_totals && (
-              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px]">
-                Registro excluído automaticamente dos totais por duplicidade geométrica.
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px]">
+                Registro excluído automaticamente dos totais por regra de auditoria / transição ou duplicidade geométrica.
               </div>
             )}
 
-            <div className="rounded-lg bg-graphite-950 border border-graphite-700/70 p-3 space-y-1.5">
-              <div className="text-[10px] uppercase tracking-wider text-silver-500 font-semibold mb-1">
+            {/* Traceable Specifications */}
+            <div className="rounded-xl bg-graphite-950/80 border border-white/[0.07] p-3.5 space-y-2">
+              <div className="text-[10px] uppercase tracking-widest text-silver-500 font-semibold">
                 Especificações & Origem Rastreável
               </div>
               <RowKV k="Tipo / Subtipo" v={`${selectedElement.element_type} • ${selectedElement.subtype}`} />
@@ -663,7 +1057,11 @@ export function CadTechnicalViewer({
                   />
                   <RowKV
                     k="Altura (H)"
-                    v={selectedElement.dimensions.height_m ? `${selectedElement.dimensions.height_m.toFixed(3)} m` : 'AUSENTE'}
+                    v={
+                      selectedElement.dimensions.height_m
+                        ? `${selectedElement.dimensions.height_m.toFixed(3)} m`
+                        : 'AUSENTE'
+                    }
                   />
                 </>
               )}
@@ -673,7 +1071,9 @@ export function CadTechnicalViewer({
                   <RowKV
                     k="Seção (L × H)"
                     v={`${((selectedElement.dimensions.width_m || 0) * 100).toFixed(1)} × ${
-                      selectedElement.dimensions.height_m ? `${(selectedElement.dimensions.height_m * 100).toFixed(1)} cm` : 'AUSENTE'
+                      selectedElement.dimensions.height_m
+                        ? `${(selectedElement.dimensions.height_m * 100).toFixed(1)} cm`
+                        : 'AUSENTE'
                     }`}
                   />
                   <RowKV
@@ -692,13 +1092,14 @@ export function CadTechnicalViewer({
                   {selectedElement.element_type === 'RAMP' && (
                     <>
                       <RowKV
-                        k="Área Projetada (Planta)"
+                        k="Área Projetada"
                         v={`${Number(selectedElement.raw_metadata?.projected_area_m2 || selectedElement.dimensions.section_area_m2 || 0).toFixed(2)} m²`}
                       />
                       <RowKV
                         k="Declividade (i%)"
                         v={
-                          selectedElement.raw_metadata?.slope_pct !== null && selectedElement.raw_metadata?.slope_pct !== undefined
+                          selectedElement.raw_metadata?.slope_pct !== null &&
+                          selectedElement.raw_metadata?.slope_pct !== undefined
                             ? `${selectedElement.raw_metadata.slope_pct}% (fator ${selectedElement.raw_metadata.slope_factor || 1})`
                             : 'NÃO INFORMADA (0%)'
                         }
@@ -711,7 +1112,11 @@ export function CadTechnicalViewer({
                   />
                   <RowKV
                     k="Espessura (h)"
-                    v={selectedElement.dimensions.thickness_m ? `${(selectedElement.dimensions.thickness_m * 100).toFixed(1)} cm` : 'AUSENTE'}
+                    v={
+                      selectedElement.dimensions.thickness_m
+                        ? `${(selectedElement.dimensions.thickness_m * 100).toFixed(1)} cm`
+                        : 'AUSENTE'
+                    }
                   />
                   <RowKV k="Perímetro" v={`${(selectedElement.dimensions.perimeter_m || 0).toFixed(2)} m`} />
                 </>
@@ -723,36 +1128,67 @@ export function CadTechnicalViewer({
                 v={`${selectedElement.origin?.source_layer || '-'} • #${selectedElement.origin?.source_handle || '-'}`}
                 mono
               />
-              <RowKV k="Confiança" v={`${Math.round((selectedElement.confidence_score || 0) * 100)}%`} mono />
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-silver-400">Confiança</span>
+                <div className="flex items-center gap-2">
+                  <div className="w-20 h-1.5 rounded-full bg-graphite-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-techblue-400"
+                      style={{ width: `${Math.round((selectedElement.confidence_score || 0) * 100)}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-silver-200 tabular-nums">
+                    {Math.round((selectedElement.confidence_score || 0) * 100)}%
+                  </span>
+                </div>
+              </div>
             </div>
 
             {/* Calculation Memories */}
-            <div className="space-y-2">
-              <div className="text-[10px] uppercase tracking-wider text-silver-500 font-semibold">
+            <div className="space-y-2.5">
+              <div className="text-[10px] uppercase tracking-widest text-silver-500 font-semibold">
                 Memória de Cálculo Determinística
               </div>
               {selectedElement.calculation_memories?.length === 0 ? (
-                <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px]">
+                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-[11px]">
                   Sem memória de cálculo (dimensão obrigatória ausente). Use Edição Controlada para informar e recalcular.
                 </div>
               ) : (
                 selectedElement.calculation_memories.map((m) => (
                   <div
                     key={m.id}
-                    className="p-3 rounded-lg bg-graphite-950 border border-graphite-700/70 space-y-1.5"
+                    className="p-3 rounded-xl bg-graphite-950/80 border border-white/[0.07] space-y-2"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-silver-200">{m.metric_type}</span>
-                      <span className="font-mono text-techblue-400 font-semibold">
-                        {m.final_result} {m.unit}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-techblue-300 font-bold tabular-nums">
+                          {m.final_result} {m.unit}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyFormula(m)}
+                          title="Copiar fórmula da memória"
+                          className="p-1 rounded-md hover:bg-white/[0.07] text-silver-400 hover:text-white transition-colors"
+                        >
+                          {copiedMemoryId === m.id ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                    <div className="font-mono text-[11px] text-silver-300 bg-graphite-900 p-2 rounded border border-graphite-800 break-words">
+                    <div className="font-mono text-[11px] text-silver-300 bg-graphite-900/90 p-2.5 rounded-lg border border-white/[0.06] break-words leading-relaxed">
                       {m.formula_expression}
                     </div>
                     <div className="text-[10px] text-silver-500 flex items-center justify-between">
-                      <span>Algoritmo: {m.algorithm_version}</span>
-                      {m.is_manual_override && <span className="text-amber-400">Edição Controlada</span>}
+                      <span className="font-mono">{m.algorithm_version}</span>
+                      {m.is_manual_override && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium">
+                          Edição Controlada
+                        </span>
+                      )}
                     </div>
                     {m.override_reason && (
                       <div className="text-[10px] text-amber-300/90">Motivo: {m.override_reason}</div>
@@ -761,39 +1197,41 @@ export function CadTechnicalViewer({
                 ))
               )}
             </div>
+          </div>
+        )}
 
-            {/* Controlled Actions */}
-            <div className="pt-2 border-t border-graphite-700/70 flex items-center gap-2">
-              {canEdit && (
-                <button
-                  onClick={() => onEditElement(selectedElement)}
-                  className="flex-1 py-2 px-3 rounded-lg bg-graphite-850 hover:bg-graphite-800 border border-graphite-700 text-silver-100 font-medium flex items-center justify-center gap-1.5"
-                >
-                  <Edit3 className="h-3.5 w-3.5" /> Edição Controlada
-                </button>
-              )}
-              {canValidate && selectedElement.validation_status !== 'VALIDATED' && (
-                <button
-                  onClick={() => onValidateElement(selectedElement.id)}
-                  disabled={
-                    selectedElement.validation_status === 'CRITICAL_BLOCKED' ||
-                    validatingId === selectedElement.id
-                  }
-                  className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-graphite-800 disabled:text-silver-500 text-white font-semibold flex items-center justify-center gap-1.5"
-                >
-                  {selectedElement.validation_status === 'CRITICAL_BLOCKED' ? (
-                    <>
-                      <ShieldAlert className="h-3.5 w-3.5" /> Bloqueado
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      {validatingId === selectedElement.id ? 'Validando...' : 'Validar'}
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
+        {/* Sticky Inspector Action Footer */}
+        {selectedElement && (
+          <div className="p-3.5 border-t border-white/[0.06] bg-graphite-900/95 flex items-center gap-2">
+            {canEdit && (
+              <button
+                onClick={() => onEditElement(selectedElement)}
+                className="flex-1 sqi-btn-ghost text-xs py-2"
+              >
+                <Edit3 className="h-3.5 w-3.5" /> Edição Controlada
+              </button>
+            )}
+            {canValidate && selectedElement.validation_status !== 'VALIDATED' && (
+              <button
+                onClick={() => onValidateElement(selectedElement.id)}
+                disabled={
+                  selectedElement.validation_status === 'CRITICAL_BLOCKED' ||
+                  validatingId === selectedElement.id
+                }
+                className="flex-1 py-2 px-3 rounded-xl bg-gradient-to-b from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:from-graphite-800 disabled:to-graphite-800 disabled:text-silver-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-all"
+              >
+                {selectedElement.validation_status === 'CRITICAL_BLOCKED' ? (
+                  <>
+                    <ShieldAlert className="h-3.5 w-3.5" /> Bloqueado
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {validatingId === selectedElement.id ? 'Validando...' : 'Validar'}
+                  </>
+                )}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -803,9 +1241,11 @@ export function CadTechnicalViewer({
 
 function RowKV({ k, v, mono = false }) {
   return (
-    <div className="flex items-center justify-between gap-2 text-[11px]">
-      <span className="text-silver-500 shrink-0">{k}</span>
-      <span className={`text-silver-200 text-right truncate ${mono ? 'font-mono' : ''}`}>{v}</span>
+    <div className="flex items-start justify-between gap-3">
+      <span className="text-silver-400 shrink-0">{k}</span>
+      <span className={`text-right text-silver-100 break-all ${mono ? 'font-mono text-[11px]' : ''}`}>
+        {v}
+      </span>
     </div>
   );
 }

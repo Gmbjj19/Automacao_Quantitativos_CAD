@@ -1,19 +1,36 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowUpDown, CheckCircle2, Edit3, Eye, Search } from 'lucide-react';
+import { ArrowUpDown, CheckCircle2, Edit3, Eye, FilterX, Search } from 'lucide-react';
 import { StatusBadge } from '../common/StatusBadge';
 
-const TYPE_LABELS = {
-  PILLAR: 'Pilar',
-  BEAM: 'Viga',
-  SLAB: 'Laje',
-  RAMP: 'Laje Rampa',
-};
-
-const TYPE_BADGE_COLORS = {
-  PILLAR: 'bg-techblue-500/15 text-techblue-400 border-techblue-500/35',
-  BEAM: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
-  SLAB: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/35',
-  RAMP: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+const TYPE_META = {
+  PILLAR: {
+    label: 'Pilar',
+    plural: 'Pilares',
+    badge: 'bg-techblue-500/15 text-techblue-300 border-techblue-400/35',
+    bar: 'from-techblue-500 via-techblue-400 to-transparent',
+    dot: 'bg-techblue-400',
+  },
+  BEAM: {
+    label: 'Viga',
+    plural: 'Vigas',
+    badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35',
+    bar: 'from-emerald-500 via-emerald-400 to-transparent',
+    dot: 'bg-emerald-400',
+  },
+  SLAB: {
+    label: 'Laje',
+    plural: 'Lajes',
+    badge: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/35',
+    bar: 'from-indigo-500 via-indigo-400 to-transparent',
+    dot: 'bg-indigo-400',
+  },
+  RAMP: {
+    label: 'Laje Rampa',
+    plural: 'Lajes Rampa',
+    badge: 'bg-amber-500/15 text-amber-300 border-amber-400/35',
+    bar: 'from-amber-500 via-amber-400 to-transparent',
+    dot: 'bg-amber-400',
+  },
 };
 
 function formatDims(el) {
@@ -51,6 +68,7 @@ export function QuantitiesTable({
   elements,
   summaryByFloor,
   summaryByType,
+  totalConcreteM3 = 0,
   onInspectInViewer,
   onEditElement,
   onValidateElement,
@@ -64,6 +82,7 @@ export function QuantitiesTable({
   const [floorFilter, setFloorFilter] = useState('ALL');
   const [sortBy, setSortBy] = useState('tag');
   const [sortDir, setSortDir] = useState('asc');
+  const [showAllRows, setShowAllRows] = useState(false);
 
   const floors = useMemo(() => {
     const set = new Set(elements.map((e) => e.floor_name || 'Sem pavimento'));
@@ -103,6 +122,11 @@ export function QuantitiesTable({
     return list;
   }, [elements, search, typeFilter, statusFilter, floorFilter, sortBy, sortDir]);
 
+  const hasActiveFilter =
+    search.trim() !== '' || typeFilter !== 'ALL' || statusFilter !== 'ALL' || floorFilter !== 'ALL';
+
+  const visibleRows = showAllRows ? filtered : filtered.slice(0, 60);
+
   const toggleSort = (field) => {
     if (sortBy === field) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     else {
@@ -111,33 +135,55 @@ export function QuantitiesTable({
     }
   };
 
+  const resetFilters = () => {
+    setSearch('');
+    setTypeFilter('ALL');
+    setStatusFilter('ALL');
+    setFloorFilter('ALL');
+  };
+
   return (
     <div className="space-y-4">
-      {/* Consolidation by Structural Type */}
+      {/* Interactive Consolidation Cards by Structural Type */}
       {summaryByType?.length > 0 && (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {['PILLAR', 'BEAM', 'SLAB', 'RAMP'].map((tKey) => {
+            const meta = TYPE_META[tKey];
             const item = summaryByType.find((x) => x.element_type === tKey);
             const active = typeFilter === tKey;
+            const sharePct =
+              totalConcreteM3 > 0 && item?.concrete_m3
+                ? ((item.concrete_m3 / totalConcreteM3) * 100).toFixed(1)
+                : '0.0';
             return (
               <button
                 key={tKey}
                 onClick={() => setTypeFilter(active ? 'ALL' : tKey)}
-                className={`text-left rounded-xl border p-3.5 transition-colors ${
-                  active
-                    ? 'border-techblue-500 bg-techblue-500/10'
-                    : 'border-graphite-700/80 bg-graphite-900 hover:border-graphite-600'
+                className={`sqi-card-interactive relative overflow-hidden text-left p-4 ${
+                  active ? '!border-techblue-400/60 !bg-techblue-500/[0.08] shadow-glow' : ''
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${TYPE_BADGE_COLORS[tKey]}`}>
-                    {TYPE_LABELS[tKey]}s
+                <div className={`absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r ${meta.bar} opacity-85`} />
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${meta.badge}`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+                    {meta.plural}
                   </span>
-                  <span className="font-mono text-xs text-silver-400">{item?.elements_count || 0} un</span>
+                  <span className="font-mono text-xs text-silver-400 tabular-nums">
+                    {item?.elements_count || 0} un
+                  </span>
                 </div>
-                <div className="mt-2.5 flex items-baseline justify-between font-mono text-xs tabular-nums">
-                  <span className="text-techblue-400 font-semibold">{(item?.concrete_m3 || 0).toFixed(3)} m³</span>
-                  <span className="text-silver-200">{(item?.formwork_m2 || 0).toFixed(2)} m²</span>
+                <div className="mt-3 flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-base font-bold text-techblue-300">
+                    {(item?.concrete_m3 || 0).toFixed(3)} <span className="text-[11px] font-normal text-silver-400">m³</span>
+                  </span>
+                  <span className="text-xs text-silver-300">{(item?.formwork_m2 || 0).toFixed(2)} m²</span>
+                </div>
+                <div className="mt-2 flex items-center justify-between text-[10px] text-silver-500 font-mono">
+                  <span>Participação no concreto</span>
+                  <span className="text-silver-300">{sharePct}%</span>
                 </div>
               </button>
             );
@@ -146,20 +192,20 @@ export function QuantitiesTable({
       )}
 
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="h-4 w-4 text-silver-500 absolute left-3 top-2.5" />
+      <div className="sqi-card p-3 flex flex-wrap items-center gap-2.5">
+        <div className="relative flex-1 min-w-[230px]">
+          <Search className="h-4 w-4 text-silver-500 absolute left-3 top-2.5 pointer-events-none" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filtrar por tag (P01, V19, L44, LR01), subtipo ou handle..."
-            className="w-full pl-9 pr-3 py-2 rounded-lg bg-graphite-900 border border-graphite-700 text-xs text-white focus:outline-none focus:border-techblue-500"
+            className="sqi-input pl-9 py-2 text-xs"
           />
         </div>
         <select
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
-          className="px-3 py-2 rounded-lg bg-graphite-900 border border-graphite-700 text-xs text-silver-200"
+          className="sqi-input w-auto py-2 text-xs text-silver-200"
         >
           <option value="ALL">Todos os Tipos</option>
           <option value="PILLAR">Pilares</option>
@@ -170,7 +216,7 @@ export function QuantitiesTable({
         <select
           value={floorFilter}
           onChange={(e) => setFloorFilter(e.target.value)}
-          className="px-3 py-2 rounded-lg bg-graphite-900 border border-graphite-700 text-xs text-silver-200"
+          className="sqi-input w-auto py-2 text-xs text-silver-200"
         >
           <option value="ALL">Todos os Pavimentos</option>
           {floors.map((f) => (
@@ -182,145 +228,191 @@ export function QuantitiesTable({
         <select
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="px-3 py-2 rounded-lg bg-graphite-900 border border-graphite-700 text-xs text-silver-200"
+          className="sqi-input w-auto py-2 text-xs text-silver-200"
         >
           <option value="ALL">Todos os Status</option>
           <option value="VALIDATED">Validado</option>
           <option value="PENDING_VALIDATION">Pendente Validação</option>
           <option value="CRITICAL_BLOCKED">Crítico Bloqueado</option>
         </select>
+
+        {hasActiveFilter && (
+          <button onClick={resetFilters} className="sqi-btn-ghost text-xs py-2 text-techblue-300">
+            <FilterX className="h-3.5 w-3.5" /> Limpar ({filtered.length})
+          </button>
+        )}
       </div>
 
       {/* Main Enterprise Quantity Table */}
-      <div className="rounded-xl border border-graphite-700/80 bg-graphite-900 overflow-x-auto">
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-graphite-700/80 bg-graphite-850 text-[11px] uppercase tracking-wider text-silver-400">
-              <th className="py-3 px-3">
-                <button onClick={() => toggleSort('tag')} className="inline-flex items-center gap-1 hover:text-white">
-                  Elemento <ArrowUpDown className="h-3 w-3" />
-                </button>
-              </th>
-              <th className="py-3 px-3">Tipo</th>
-              <th className="py-3 px-3">Pavimento</th>
-              <th className="py-3 px-3">Dimensões</th>
-              <th className="py-3 px-3 text-center">Qtd</th>
-              <th className="py-3 px-3 text-right">
-                <button onClick={() => toggleSort('concrete')} className="inline-flex items-center gap-1 hover:text-white">
-                  Concreto (m³) <ArrowUpDown className="h-3 w-3" />
-                </button>
-              </th>
-              <th className="py-3 px-3 text-right">
-                <button onClick={() => toggleSort('formwork')} className="inline-flex items-center gap-1 hover:text-white">
-                  Fôrma (m²) <ArrowUpDown className="h-3 w-3" />
-                </button>
-              </th>
-              <th className="py-3 px-3 text-right">Aço (kg)</th>
-              <th className="py-3 px-3">Status</th>
-              <th className="py-3 px-3">Origem</th>
-              <th className="py-3 px-3 text-right">Ações</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-graphite-700/50">
-            {filtered.length === 0 ? (
-              <tr>
-                <td colSpan={11} className="py-10 text-center text-silver-500">
-                  Nenhum elemento estrutural encontrado para os filtros aplicados.
-                </td>
+      <div className="sqi-card overflow-hidden">
+        <div className="overflow-x-auto max-h-[620px] overflow-y-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="sticky top-0 z-10 bg-graphite-900/95 backdrop-blur-md border-b border-white/[0.08]">
+              <tr className="text-[10px] uppercase tracking-widest text-silver-400">
+                <th className="py-3.5 px-3.5">
+                  <button
+                    onClick={() => toggleSort('tag')}
+                    className="inline-flex items-center gap-1 hover:text-white transition-colors"
+                  >
+                    Elemento <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="py-3.5 px-3">Tipo</th>
+                <th className="py-3.5 px-3">Pavimento</th>
+                <th className="py-3.5 px-3">Dimensões</th>
+                <th className="py-3.5 px-3 text-center">Qtd</th>
+                <th className="py-3.5 px-3 text-right">
+                  <button
+                    onClick={() => toggleSort('concrete')}
+                    className="inline-flex items-center gap-1 hover:text-white transition-colors"
+                  >
+                    Concreto (m³) <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="py-3.5 px-3 text-right">
+                  <button
+                    onClick={() => toggleSort('formwork')}
+                    className="inline-flex items-center gap-1 hover:text-white transition-colors"
+                  >
+                    Fôrma (m²) <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="py-3.5 px-3 text-right">Aço (kg)</th>
+                <th className="py-3.5 px-3">Status</th>
+                <th className="py-3.5 px-3">Origem</th>
+                <th className="py-3.5 px-3.5 text-right">Ações</th>
               </tr>
-            ) : (
-              filtered.map((el) => (
-                <tr
-                  key={el.id}
-                  className={`hover:bg-graphite-850/80 transition-colors ${
-                    el.is_excluded_from_totals ? 'opacity-60' : ''
-                  }`}
-                >
-                  <td className="py-2.5 px-3 font-mono font-semibold text-white">
-                    {el.tag || <span className="text-amber-400">SEM_TAG</span>}
-                    {el.is_excluded_from_totals && (
-                      <span className="ml-1.5 text-[10px] text-amber-400 font-normal">(DUP)</span>
-                    )}
-                  </td>
-                  <td className="py-2.5 px-3 text-silver-300">
-                    <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold border ${TYPE_BADGE_COLORS[el.element_type] || ''}`}>
-                      {TYPE_LABELS[el.element_type] || el.element_type}
-                    </span>
-                    <div className="text-[10px] text-silver-500 mt-0.5">
-                      {el.subtype}
-                      {el.element_type === 'PILLAR' ? ` • ${el.continuity}` : ''}
-                    </div>
-                  </td>
-                  <td className="py-2.5 px-3 text-silver-300">{el.floor_name || 'Sem pavimento'}</td>
-                  <td className="py-2.5 px-3 font-mono text-silver-200">{formatDims(el)}</td>
-                  <td className="py-2.5 px-3 text-center font-mono">{el.quantity}</td>
-                  <td className="py-2.5 px-3 text-right font-mono font-semibold text-techblue-400 tabular-nums">
-                    {el.quantities.concrete_volume_m3 !== null
-                      ? el.quantities.concrete_volume_m3.toFixed(4)
-                      : '—'}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono text-silver-100 tabular-nums">
-                    {el.quantities.formwork_area_m2 !== null
-                      ? el.quantities.formwork_area_m2.toFixed(4)
-                      : '—'}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono text-silver-400 tabular-nums">
-                    {(el.quantities.steel_weight_kg || 0).toFixed(2)}
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <StatusBadge value={el.validation_status} />
-                  </td>
-                  <td className="py-2.5 px-3 font-mono text-[11px] text-silver-400 max-w-[160px] truncate">
-                    {el.origin?.source_filename || '-'} #{el.origin?.source_handle || '-'}
-                  </td>
-                  <td className="py-2.5 px-3 text-right">
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        onClick={() => onInspectInViewer(el)}
-                        title="Localizar no Visualizador Técnico"
-                        className="p-1.5 rounded bg-graphite-850 hover:bg-techblue-500/20 text-techblue-400 border border-graphite-700"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                      </button>
-                      {canEdit && (
-                        <button
-                          onClick={() => onEditElement(el)}
-                          title="Edição Controlada"
-                          className="p-1.5 rounded bg-graphite-850 hover:bg-graphite-700 text-silver-200 border border-graphite-700"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      {canValidate && el.validation_status === 'PENDING_VALIDATION' && (
-                        <button
-                          onClick={() => onValidateElement(el.id)}
-                          disabled={validatingId === el.id}
-                          title="Validar Elemento"
-                          className="p-1.5 rounded bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/30"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
+            </thead>
+            <tbody className="divide-y divide-white/[0.05]">
+              {visibleRows.length === 0 ? (
+                <tr>
+                  <td colSpan={11} className="py-12 text-center text-silver-500">
+                    Nenhum elemento estrutural encontrado para os filtros aplicados.
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : (
+                visibleRows.map((el) => {
+                  const meta = TYPE_META[el.element_type];
+                  return (
+                    <tr
+                      key={el.id}
+                      className={`hover:bg-white/[0.03] transition-colors ${
+                        el.is_excluded_from_totals ? 'opacity-55' : ''
+                      }`}
+                    >
+                      <td className="py-3 px-3.5 font-mono font-semibold text-white whitespace-nowrap">
+                        {el.tag || <span className="text-amber-400">SEM_TAG</span>}
+                        {el.is_excluded_from_totals && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-[9px] text-amber-300 font-normal">
+                            EXCL
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-silver-300 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                            meta?.badge || ''
+                          }`}
+                        >
+                          {meta?.label || el.element_type}
+                        </span>
+                        <div className="text-[10px] text-silver-500 mt-0.5">
+                          {el.subtype}
+                          {el.element_type === 'PILLAR' ? ` • ${el.continuity}` : ''}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-silver-300 whitespace-nowrap">
+                        {el.floor_name || 'Sem pavimento'}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-silver-200 whitespace-nowrap">{formatDims(el)}</td>
+                      <td className="py-3 px-3 text-center font-mono text-silver-300">{el.quantity}</td>
+                      <td className="py-3 px-3 text-right font-mono font-semibold text-techblue-300 tabular-nums whitespace-nowrap">
+                        {el.quantities.concrete_volume_m3 !== null
+                          ? el.quantities.concrete_volume_m3.toFixed(4)
+                          : '—'}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono text-silver-100 tabular-nums whitespace-nowrap">
+                        {el.quantities.formwork_area_m2 !== null
+                          ? el.quantities.formwork_area_m2.toFixed(4)
+                          : '—'}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono text-silver-400 tabular-nums whitespace-nowrap">
+                        {(el.quantities.steel_weight_kg || 0).toFixed(2)}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <StatusBadge value={el.validation_status} />
+                      </td>
+                      <td className="py-3 px-3 font-mono text-[11px] text-silver-400 max-w-[165px] truncate">
+                        {el.origin?.source_filename || '-'} #{el.origin?.source_handle || '-'}
+                      </td>
+                      <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => onInspectInViewer(el)}
+                            title="Localizar e focar no Visualizador Técnico"
+                            className="p-1.5 rounded-lg bg-white/[0.04] hover:bg-techblue-500/20 text-techblue-300 border border-white/[0.08] transition-colors"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                          </button>
+                          {canEdit && (
+                            <button
+                              onClick={() => onEditElement(el)}
+                              title="Edição Controlada"
+                              className="p-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] text-silver-200 border border-white/[0.08] transition-colors"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {canValidate && el.validation_status === 'PENDING_VALIDATION' && (
+                            <button
+                              onClick={() => onValidateElement(el.id)}
+                              disabled={validatingId === el.id}
+                              title="Validar Elemento"
+                              className="p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-400/30 transition-colors"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Table Footer / Row Limit Toggle */}
+        <div className="px-4 py-3 border-t border-white/[0.06] bg-graphite-950/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-silver-400">
+          <span className="font-mono tabular-nums">
+            Exibindo <strong className="text-white">{visibleRows.length}</strong> de{' '}
+            <strong className="text-white">{filtered.length}</strong> elemento(s)
+            {filtered.length !== elements.length ? ` (${elements.length} no total)` : ''}
+          </span>
+          {filtered.length > 60 && (
+            <button
+              onClick={() => setShowAllRows((v) => !v)}
+              className="text-techblue-300 hover:text-techblue-200 font-semibold transition-colors"
+            >
+              {showAllRows ? 'Recolher para 60 linhas' : `Exibir todos os ${filtered.length} elementos`}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Floor Consolidation Strip */}
       {summaryByFloor?.length > 0 && (
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {summaryByFloor.map((fl) => (
             <div
               key={fl.floor_name}
-              className="rounded-xl border border-graphite-700/70 bg-graphite-900/70 p-3 flex items-center justify-between text-xs"
+              className="sqi-card px-4 py-3 flex items-center justify-between gap-3 text-xs"
             >
-              <span className="font-medium text-silver-300">{fl.floor_name}</span>
-              <span className="font-mono text-silver-400 tabular-nums">
-                {fl.concrete_m3.toFixed(2)} m³ • {fl.formwork_m2.toFixed(1)} m²
+              <span className="font-medium text-silver-200 truncate">{fl.floor_name}</span>
+              <span className="font-mono text-techblue-300 tabular-nums shrink-0">
+                {fl.concrete_m3.toFixed(2)} m³ <span className="text-silver-500">•</span>{' '}
+                <span className="text-silver-300">{fl.formwork_m2.toFixed(1)} m²</span>
               </span>
             </div>
           ))}

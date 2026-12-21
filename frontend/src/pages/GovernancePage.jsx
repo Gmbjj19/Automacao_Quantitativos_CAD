@@ -1,7 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Save, ShieldCheck, SlidersHorizontal, UserPlus } from 'lucide-react';
+import {
+  CheckCircle2,
+  Lock,
+  Save,
+  ShieldCheck,
+  SlidersHorizontal,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+
+const ROLE_STYLES = {
+  SUPER_ADMIN: 'bg-purple-500/15 border-purple-400/35 text-purple-300',
+  COMPANY_ADMIN: 'bg-techblue-500/15 border-techblue-400/35 text-techblue-300',
+  ENGINEER: 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300',
+  ANALYST: 'bg-amber-500/15 border-amber-400/35 text-amber-300',
+  VIEWER: 'bg-slate-500/15 border-slate-400/30 text-silver-300',
+};
 
 export function GovernancePage() {
   const { hasPermission } = useAuth();
@@ -69,45 +85,67 @@ export function GovernancePage() {
 
   return (
     <div className="space-y-6">
+      {/* Header */}
       <div>
-        <p className="text-xs uppercase tracking-wider text-techblue-400 font-semibold">
+        <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-techblue-500/10 border border-techblue-400/20 text-[10px] font-semibold uppercase tracking-widest text-techblue-300 mb-2">
+          <span className="h-1.5 w-1.5 rounded-full bg-techblue-400" />
           Configuração Técnica & Segurança SaaS
+        </div>
+        <h1 className="text-2xl sm:text-3xl font-display font-bold text-white tracking-tight">
+          Critérios de Medição, RBAC & Auditoria
+        </h1>
+        <p className="text-xs text-silver-400 mt-1">
+          Parâmetros determinísticos congelados por revisão, controle de acesso multi-tenant e trilha imutável.
         </p>
-        <h1 className="text-2xl font-semibold text-white mt-0.5">Critérios de Medição, RBAC & Auditoria</h1>
       </div>
 
       {notice && (
-        <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300">
-          {notice}
+        <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-200 flex items-center justify-between gap-3">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+            {notice}
+          </span>
+          <button onClick={() => setNotice('')} className="text-emerald-300 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
+
       {error && (
-        <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
-          {error}
+        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button onClick={() => setError('')} className="text-rose-300 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
       {/* Configurable Measurement Criteria */}
       {rules && (
-        <form
-          onSubmit={handleSaveCriteria}
-          className="rounded-xl border border-graphite-700/80 bg-graphite-900 p-5 space-y-4 text-xs"
-        >
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <SlidersHorizontal className="h-4 w-4 text-techblue-400" /> Critérios Determinísticos de Medição
-            </h2>
+        <form onSubmit={handleSaveCriteria} className="sqi-card relative overflow-hidden p-5 sm:p-6 space-y-5 text-xs">
+          <div className="absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r from-techblue-500 via-techblue-400 to-transparent" />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="h-9 w-9 rounded-xl bg-techblue-500/15 border border-techblue-400/25 flex items-center justify-center text-techblue-300">
+                <SlidersHorizontal className="h-4 w-4" />
+              </span>
+              <div>
+                <h2 className="text-sm font-display font-semibold text-white">
+                  Critérios Determinísticos de Medição
+                </h2>
+                <p className="text-[11px] text-silver-400">
+                  Aplicados no motor matemático e congelados como snapshot imutável em cada nova revisão.
+                </p>
+              </div>
+            </div>
             {canEditCriteria && (
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-lg bg-techblue-500 hover:bg-techblue-600 text-white font-semibold flex items-center gap-1.5"
-              >
+              <button type="submit" className="sqi-btn-primary text-xs">
                 <Save className="h-3.5 w-3.5" /> Salvar Critérios
               </button>
             )}
           </div>
 
-          <div className="grid sm:grid-cols-3 gap-4">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             <NumField
               label="Casas decimais Concreto (m³)"
               value={rules.concrete_round_decimals}
@@ -154,26 +192,36 @@ export function GovernancePage() {
 
       {/* Company Members & RBAC */}
       {canManageMembers && (
-        <div className="rounded-xl border border-graphite-700/80 bg-graphite-900 p-5 space-y-4 text-xs">
-          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-techblue-400" /> Controle de Acesso por Função (RBAC)
-          </h2>
+        <div className="sqi-card p-5 sm:p-6 space-y-5 text-xs">
+          <div className="flex items-center gap-3">
+            <span className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center text-emerald-300">
+              <ShieldCheck className="h-4 w-4" />
+            </span>
+            <div>
+              <h2 className="text-sm font-display font-semibold text-white">
+                Controle de Acesso por Função (RBAC)
+              </h2>
+              <p className="text-[11px] text-silver-400">
+                Isolamento estrito por empresa com verificação de permissões no backend FastAPI.
+              </p>
+            </div>
+          </div>
 
-          <form onSubmit={handleAddMember} className="grid sm:grid-cols-5 gap-2.5">
+          <form onSubmit={handleAddMember} className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
             <input
               required
               value={mName}
               onChange={(e) => setMName(e.target.value)}
               placeholder="Nome completo"
-              className="px-3 py-2 rounded-lg bg-graphite-950 border border-graphite-700 text-white"
+              className="sqi-input"
             />
             <input
               required
               type="email"
               value={mEmail}
               onChange={(e) => setMEmail(e.target.value)}
-              placeholder="E-mail"
-              className="px-3 py-2 rounded-lg bg-graphite-950 border border-graphite-700 text-white"
+              placeholder="E-mail corporativo"
+              className="sqi-input"
             />
             <input
               required
@@ -182,59 +230,88 @@ export function GovernancePage() {
               value={mPass}
               onChange={(e) => setMPass(e.target.value)}
               placeholder="Senha inicial (8+)"
-              className="px-3 py-2 rounded-lg bg-graphite-950 border border-graphite-700 text-white"
+              className="sqi-input"
             />
             <select
               value={mRole}
               onChange={(e) => setMRole(e.target.value)}
-              className="px-3 py-2 rounded-lg bg-graphite-950 border border-graphite-700 text-white font-mono"
+              className="sqi-input font-mono"
             >
               <option value="COMPANY_ADMIN">COMPANY_ADMIN</option>
               <option value="ENGINEER">ENGINEER</option>
               <option value="ANALYST">ANALYST</option>
               <option value="VIEWER">VIEWER</option>
             </select>
-            <button
-              type="submit"
-              className="px-3 py-2 rounded-lg bg-techblue-500 hover:bg-techblue-600 text-white font-semibold flex items-center justify-center gap-1.5"
-            >
+            <button type="submit" className="sqi-btn-primary text-xs">
               <UserPlus className="h-3.5 w-3.5" /> Adicionar
             </button>
           </form>
 
-          <div className="divide-y divide-graphite-700/60 border border-graphite-700/70 rounded-lg overflow-hidden">
-            {members.map((m) => (
-              <div key={m.membership_id} className="px-4 py-2.5 flex items-center justify-between bg-graphite-950/60">
-                <div>
-                  <span className="font-medium text-white">{m.full_name}</span>
-                  <span className="text-silver-400 ml-2">{m.email}</span>
+          <div className="divide-y divide-white/[0.05] border border-white/[0.07] rounded-xl overflow-hidden bg-graphite-950/60">
+            {members.map((m) => {
+              const initials = (m.full_name || 'U')
+                .split(' ')
+                .slice(0, 2)
+                .map((p) => p[0])
+                .join('')
+                .toUpperCase();
+              const roleCls = ROLE_STYLES[m.role] || ROLE_STYLES.VIEWER;
+              return (
+                <div
+                  key={m.membership_id}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="h-8 w-8 rounded-full bg-gradient-to-br from-techblue-500/25 to-graphite-800 border border-white/[0.1] flex items-center justify-center text-[11px] font-semibold text-white shrink-0">
+                      {initials}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-medium text-white truncate">{m.full_name}</div>
+                      <div className="text-[11px] text-silver-400 truncate">{m.email}</div>
+                    </div>
+                  </div>
+                  <span className={`font-mono text-[10px] font-semibold px-2.5 py-0.5 rounded-full border ${roleCls}`}>
+                    {m.role}
+                  </span>
                 </div>
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-techblue-500/15 border border-techblue-500/35 text-techblue-400">
-                  {m.role}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
       {/* Operation Audit Trail */}
       {canReadAudit && (
-        <div className="rounded-xl border border-graphite-700/80 bg-graphite-900 overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-graphite-700/70 text-sm font-semibold text-white">
-            Trilha Imutável de Auditoria de Operações ({logs.length})
+        <div className="sqi-card overflow-hidden">
+          <div className="px-5 py-4 border-b border-white/[0.06] flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <span className="h-7 w-7 rounded-lg bg-indigo-500/15 border border-indigo-400/25 flex items-center justify-center text-indigo-300">
+                <Lock className="h-3.5 w-3.5" />
+              </span>
+              <span className="text-sm font-display font-semibold text-white">
+                Trilha Imutável de Auditoria de Operações
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-silver-400 px-2 py-0.5 rounded-md bg-white/[0.03] border border-white/[0.06]">
+              {logs.length} evento(s)
+            </span>
           </div>
-          <div className="divide-y divide-graphite-700/50 max-h-72 overflow-y-auto text-xs">
+          <div className="divide-y divide-white/[0.05] max-h-80 overflow-y-auto text-xs">
             {logs.map((l) => (
-              <div key={l.id} className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-mono text-techblue-400">{l.action}</span>
-                  <span className="text-silver-500 ml-2">{l.resource_type}</span>
-                  <span className="text-silver-400 ml-2 font-mono text-[11px]">
+              <div
+                key={l.id}
+                className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 hover:bg-white/[0.02] transition-colors"
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded-md bg-techblue-500/10 border border-techblue-400/20 text-techblue-300">
+                    {l.action}
+                  </span>
+                  <span className="text-silver-400 text-[11px]">{l.resource_type}</span>
+                  <span className="text-silver-500 font-mono text-[11px] truncate max-w-md">
                     {JSON.stringify(l.details).slice(0, 120)}
                   </span>
                 </div>
-                <span className="font-mono text-[11px] text-silver-500">
+                <span className="font-mono text-[11px] text-silver-500 tabular-nums shrink-0">
                   {new Date(l.created_at).toLocaleString('pt-BR')}
                 </span>
               </div>
@@ -248,15 +325,15 @@ export function GovernancePage() {
 
 function NumField({ label, value, onChange, step = '1', disabled }) {
   return (
-    <div>
-      <label className="block text-silver-400 mb-1">{label}</label>
+    <div className="p-3 rounded-xl bg-graphite-950/60 border border-white/[0.06]">
+      <label className="block text-[11px] text-silver-400 mb-1.5 font-medium">{label}</label>
       <input
         type="number"
         step={step}
         disabled={disabled}
         value={value ?? ''}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full px-3 py-2 rounded-lg bg-graphite-950 border border-graphite-700 text-white font-mono disabled:opacity-50"
+        className="sqi-input font-mono disabled:opacity-50"
       />
     </div>
   );

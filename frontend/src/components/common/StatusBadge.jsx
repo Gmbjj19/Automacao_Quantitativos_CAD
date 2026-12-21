@@ -1,29 +1,83 @@
 import React from 'react';
 
 const STYLES = {
-  VALIDATED: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  PENDING_VALIDATION: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
-  CRITICAL_BLOCKED: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-  CRITICAL: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-  WARNING: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
-  INFO: 'bg-slate-500/15 text-silver-300 border-slate-500/30',
-  COMPLETED: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  COMPLETED_WITH_WARNINGS: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-  RUNNING: 'bg-techblue-500/20 text-techblue-400 border-techblue-500/40',
-  QUEUED: 'bg-slate-500/20 text-silver-300 border-slate-500/30',
-  FAILED: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-  OPEN: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-  RESOLVED: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  ACKNOWLEDGED: 'bg-slate-500/20 text-silver-300 border-slate-500/30',
-  PROCESSED: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  UPLOADED: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
-  REJECTED: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
-  DRAFT: 'bg-slate-500/20 text-silver-300 border-slate-500/30',
+  VALIDATED: {
+    pill: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    dot: 'bg-emerald-400',
+  },
+  PENDING_VALIDATION: {
+    pill: 'bg-sky-500/15 text-sky-300 border-sky-400/30',
+    dot: 'bg-sky-400',
+  },
+  CRITICAL_BLOCKED: {
+    pill: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+    dot: 'bg-rose-400',
+  },
+  CRITICAL: {
+    pill: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+    dot: 'bg-rose-400',
+  },
+  WARNING: {
+    pill: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+    dot: 'bg-amber-400',
+  },
+  INFO: {
+    pill: 'bg-slate-500/15 text-silver-300 border-white/10',
+    dot: 'bg-silver-400',
+  },
+  COMPLETED: {
+    pill: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    dot: 'bg-emerald-400',
+  },
+  COMPLETED_WITH_WARNINGS: {
+    pill: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+    dot: 'bg-amber-400',
+  },
+  RUNNING: {
+    pill: 'bg-techblue-500/20 text-techblue-300 border-techblue-400/40',
+    dot: 'bg-techblue-400 animate-pulse',
+  },
+  QUEUED: {
+    pill: 'bg-slate-500/15 text-silver-300 border-white/10',
+    dot: 'bg-silver-400',
+  },
+  FAILED: {
+    pill: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+    dot: 'bg-rose-400',
+  },
+  OPEN: {
+    pill: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+    dot: 'bg-rose-400',
+  },
+  RESOLVED: {
+    pill: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    dot: 'bg-emerald-400',
+  },
+  ACKNOWLEDGED: {
+    pill: 'bg-slate-500/15 text-silver-300 border-white/10',
+    dot: 'bg-silver-400',
+  },
+  PROCESSED: {
+    pill: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    dot: 'bg-emerald-400',
+  },
+  UPLOADED: {
+    pill: 'bg-sky-500/15 text-sky-300 border-sky-400/30',
+    dot: 'bg-sky-400',
+  },
+  REJECTED: {
+    pill: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+    dot: 'bg-rose-400',
+  },
+  DRAFT: {
+    pill: 'bg-slate-500/15 text-silver-300 border-white/10',
+    dot: 'bg-silver-400',
+  },
 };
 
 const LABELS = {
   VALIDATED: 'Validado',
-  PENDING_VALIDATION: 'Pendente Validação',
+  PENDING_VALIDATION: 'Pendente',
   CRITICAL_BLOCKED: 'Crítico Bloqueado',
   CRITICAL: 'Crítico',
   WARNING: 'Atenção',
@@ -43,11 +97,15 @@ const LABELS = {
 };
 
 export function StatusBadge({ value, className = '' }) {
-  const cls = STYLES[value] || 'bg-slate-500/15 text-silver-300 border-slate-500/30';
+  const cfg = STYLES[value] || {
+    pill: 'bg-slate-500/15 text-silver-300 border-white/10',
+    dot: 'bg-silver-400',
+  };
   return (
     <span
-      className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium border tracking-wide ${cls} ${className}`}
+      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border tracking-wide whitespace-nowrap ${cfg.pill} ${className}`}
     >
+      <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${cfg.dot}`} />
       {LABELS[value] || value}
     </span>
   );

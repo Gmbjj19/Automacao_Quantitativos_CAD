@@ -4,14 +4,43 @@
 
 @layer base {
   body {
-    background-color: #070A0F;
+    background-color: #06080D;
     color: #F1F5F9;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    background-image: radial-gradient(ellipse 75% 42% at 50% -12%, rgba(37, 99, 235, 0.13), transparent 70%);
+    background-attachment: fixed;
+  }
+
+  h1, h2, h3 {
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+    letter-spacing: -0.02em;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #334155 #0B0F17;
+    scrollbar-color: #243148 #0B0F18;
+  }
+}
+
+@layer components {
+  .sqi-card {
+    @apply rounded-2xl border border-white/[0.07] bg-graphite-900/90 backdrop-blur-md shadow-card;
+  }
+
+  .sqi-card-interactive {
+    @apply sqi-card transition-all duration-200 hover:border-techblue-400/35 hover:bg-graphite-850/95;
+  }
+
+  .sqi-input {
+    @apply w-full px-3.5 py-2.5 rounded-xl bg-graphite-950/90 border border-white/[0.09] text-sm text-white placeholder:text-silver-500 transition-all focus:outline-none focus:border-techblue-400/70 focus:ring-2 focus:ring-techblue-500/20;
+  }
+
+  .sqi-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-b from-techblue-500 to-techblue-600 hover:from-techblue-500 hover:to-techblue-500 text-white font-semibold shadow-glow transition-all duration-150 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .sqi-btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] hover:border-white/[0.14] text-silver-200 font-medium transition-all duration-150 disabled:opacity-50;
   }
 }
 
@@ -20,9 +49,20 @@
 }
 
 .cad-grid-bg {
-  background-color: #06090F;
+  background-color: #05070C;
   background-image:
-    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
-  background-size: 28px 28px;
+    linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
+    linear-gradient(to right, rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+}
+
+.blueprint-ambient {
+  background-image:
+    radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.14), transparent 45%),
+    radial-gradient(circle at 80% 80%, rgba(37, 99, 235, 0.16), transparent 50%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.05) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
 }

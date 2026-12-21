@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sqi-postgres
+    environment:
+      POSTGRES_DB: sqi_db
+      POSTGRES_USER: sqi_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sqi_dev_change_me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - sqi_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sqi_user -d sqi_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sqi-backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://sqi_user:${POSTGRES_PASSWORD:-sqi_dev_change_me}@postgres:5432/sqi_db
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-min-32-chars-secret}
+      STORAGE_ROOT: /data/vault
+      CORS_ORIGINS: http://localhost:5174,http://localhost:5173
+    ports:
+      - "8000:8000"
+    volumes:
+      - sqi_vault_data:/data/vault
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sqi-frontend
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000
+      VITE_APP_MODE: standalone_api
+    ports:
+      - "5174:5174"
+    depends_on:
+      - backend
+
+volumes:
+  sqi_pg_data:
+  sqi_vault_data:

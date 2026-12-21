@@ -1,0 +1,11 @@
+{
+  // Ready for Base44 platform linking (`base44 link`) when publishing the application layer.
+  // Heavy CAD/geometric processing always stays isolated in the Python FastAPI engine.
+  "name": "ai-structural-quantity-intelligence",
+  "site": {
+    "installCommand": "npm install",
+    "buildCommand": "npm run build",
+    "serveCommand": "npm run dev",
+    "outputDirectory": "./dist"
+  }
+}

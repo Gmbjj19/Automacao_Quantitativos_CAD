@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+backend/data/
+backend/.env
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.env.local
+
+# Confidential client calibration projects (never commit)
+projetos-calibracao/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.log

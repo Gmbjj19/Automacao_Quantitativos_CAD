@@ -92,6 +92,25 @@ def run_technical_audit(
             )
         )
 
+    if parse_result.detail_regions:
+        findings.append(
+            AuditFindingSpec(
+                code="DETAIL_VIEWPORT_EXCLUDED",
+                severity="INFO",
+                title=f"{len(parse_result.detail_regions)} região(ões) de corte/detalhe isolada(s) fora da planta principal",
+                description=(
+                    f"O segmentador espacial isolou {len(parse_result.excluded_detail_handles)} primitivas "
+                    f"em {len(parse_result.detail_regions)} regiões auxiliares (cortes, detalhes ampliados ou blocos na margem) "
+                    f"para evitar dupla contagem nos quantitativos da planta principal."
+                ),
+                evidence={
+                    "detail_regions_count": len(parse_result.detail_regions),
+                    "excluded_primitives_count": len(parse_result.excluded_detail_handles),
+                    "regions": parse_result.detail_regions[:8],
+                },
+            )
+        )
+
     if not pillars and not beams and not slabs_ramps:
         findings.append(
             AuditFindingSpec(
@@ -409,19 +428,35 @@ def run_technical_audit(
             )
         if b.height_m is None or b.height_m <= 0:
             critical_temp_ids.add(b.temp_id)
-            findings.append(
-                AuditFindingSpec(
-                    code="MISSING_BEAM_HEIGHT",
-                    severity="CRITICAL",
-                    title=f"Altura de seção ausente na viga ({label})",
-                    description=(
-                        f"Largura medida {b.width_m*100:.1f} cm e comprimento {b.length_m:.2f} m, "
-                        f"porém sem texto de seção (ex.: 19/50) associado. Informe a altura via edição controlada."
-                    ),
-                    element_temp_id=b.temp_id,
-                    evidence={"width_m": b.width_m, "length_m": b.length_m},
+            if b.is_variable_height:
+                findings.append(
+                    AuditFindingSpec(
+                        code="VARIABLE_BEAM_HEIGHT",
+                        severity="CRITICAL",
+                        title=f"Viga de altura variável ({label}) — informar altura média",
+                        description=(
+                            f"A seção textual indica altura variável (ex.: {int(round(b.width_m*100))}/VAR) "
+                            f"ao longo de C={b.length_m:.2f} m. O motor não estima alturas variáveis: informe a altura média "
+                            f"via edição controlada para liberar o cálculo determinístico."
+                        ),
+                        element_temp_id=b.temp_id,
+                        evidence={"width_m": b.width_m, "length_m": b.length_m, "is_variable_height": True},
+                    )
                 )
-            )
+            else:
+                findings.append(
+                    AuditFindingSpec(
+                        code="MISSING_BEAM_HEIGHT",
+                        severity="CRITICAL",
+                        title=f"Altura de seção ausente na viga ({label})",
+                        description=(
+                            f"Largura medida {b.width_m*100:.1f} cm e comprimento {b.length_m:.2f} m, "
+                            f"porém sem texto de seção (ex.: 19/50) associado. Informe a altura via edição controlada."
+                        ),
+                        element_temp_id=b.temp_id,
+                        evidence={"width_m": b.width_m, "length_m": b.length_m},
+                    )
+                )
         if b.declared_bw_m and abs(b.width_m - b.declared_bw_m) > 0.04:
             findings.append(
                 AuditFindingSpec(

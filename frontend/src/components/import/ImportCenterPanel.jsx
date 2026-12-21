@@ -313,6 +313,19 @@ export function ImportCenterPanel({
                       {pfReport.cad_convention && (
                         <MetaPill label="Padrão CAD" value={pfReport.cad_convention} accent />
                       )}
+                      {pfReport.reader_mode && (
+                        <MetaPill
+                          label="Leitor"
+                          value={pfReport.reader_mode === 'FAST_STREAMING_ASCII' ? 'Fast Stream v2' : 'ezdxf Full'}
+                          accent
+                        />
+                      )}
+                      {pfReport.detail_regions_excluded_count > 0 && (
+                        <MetaPill
+                          label="Cortes/Detalhes Isolados"
+                          value={`${pfReport.detail_regions_excluded_count} região(ões)`}
+                        />
+                      )}
                       {pfReport.detected_floor_elevation_m !== undefined &&
                         pfReport.detected_floor_elevation_m !== null && (
                           <MetaPill label="Cota Nível" value={`${pfReport.detected_floor_elevation_m} m`} accent />

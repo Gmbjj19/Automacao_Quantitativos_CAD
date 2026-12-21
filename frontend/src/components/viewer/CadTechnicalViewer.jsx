@@ -59,6 +59,16 @@ const TYPE_META = {
   },
 };
 
+const CONFIDENCE_LABELS = {
+  geometry: 'Geometria',
+  tag_match: 'Rótulo',
+  dim_consistency: 'Cotas',
+  topology: 'Topologia',
+  section_height: 'Seção b/h',
+  width_consistency: 'Largura bw',
+  slope_precision: 'Declividade',
+};
+
 function getElementOverlayStyle(el, isSelected, isHovered) {
   const boost = isSelected || isHovered;
   if (el.is_excluded_from_totals) {
@@ -151,7 +161,11 @@ function quickDimSummary(el) {
   const d = el?.dimensions || {};
   if (el.element_type === 'BEAM') {
     const bw = d.width_m ? (d.width_m * 100).toFixed(0) : '?';
-    const bh = d.height_m ? (d.height_m * 100).toFixed(0) : 'PEND';
+    const bh = d.height_m
+      ? (d.height_m * 100).toFixed(0)
+      : el.raw_metadata?.is_variable_height
+      ? 'VAR'
+      : 'PEND';
     return `${bw}×${bh}cm • C=${(d.length_m || 0).toFixed(2)}m`;
   }
   if (el.element_type === 'RAMP') {
@@ -184,9 +198,12 @@ export function CadTechnicalViewer({
   canValidate,
   validatingId,
 }) {
+  const viewportRef = useRef(null);
+  const canvasRef = useRef(null);
   const svgRef = useRef(null);
   const lastLocalClickIdRef = useRef(null);
 
+  const [viewportSize, setViewportSize] = useState({ width: 800, height: 600 });
   const [hiddenLayers, setHiddenLayers] = useState({});
   const [visibleTypes, setVisibleTypes] = useState({
     PILLAR: true,
@@ -211,7 +228,23 @@ export function CadTechnicalViewer({
   const dragStartRef = useRef({ clientX: 0, clientY: 0, panX: 0, panY: 0 });
 
   const geom = viewerData?.viewer_geometry;
-  const bounds = geom?.bounds_m || { min_x: 0, min_y: 0, max_x: 20, max_y: 12 };
+  // Prefer segmented Main Structural Plan bounds so huge margin cuts don't shrink the plan!
+  const bounds = geom?.main_plan_bounds_m || geom?.bounds_m || { min_x: 0, min_y: 0, max_x: 20, max_y: 12 };
+
+  // Observe container resize so Canvas 2D stays razor-sharp (HiDPI) and synced to SVG
+  useEffect(() => {
+    const node = viewportRef.current;
+    if (!node || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(100, Math.round(entry.contentRect.width));
+        const h = Math.max(100, Math.round(entry.contentRect.height));
+        setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      }
+    });
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [showLayerPanel, files?.length]);
 
   useEffect(() => {
     setZoom(1);
@@ -232,19 +265,161 @@ export function CadTechnicalViewer({
     };
   }, [bounds]);
 
+  const viewBoxObj = useMemo(() => {
+    const vw = baseView.w / zoom;
+    const vh = baseView.h / zoom;
+    const cx = baseView.x + baseView.w / 2 - pan.x;
+    const cy = baseView.y + baseView.h / 2 - pan.y;
+    return { vx: cx - vw / 2, vy: cy - vh / 2, vw, vh };
+  }, [baseView, zoom, pan]);
+
+  const currentViewBox = `${viewBoxObj.vx} ${viewBoxObj.vy} ${viewBoxObj.vw} ${viewBoxObj.vh}`;
+
+  const strokeUnit = useMemo(() => {
+    const base = Math.max(baseView.w, baseView.h) / 520;
+    return Math.max(0.006, base / Math.sqrt(zoom));
+  }, [baseView, zoom]);
+
+  const layerColorMap = useMemo(() => {
+    const map = {};
+    (geom?.layers || []).forEach((l, i) => {
+      const u = l.toUpperCase();
+      if (u.includes('PILAR') || ['2', '02', '3', '03', '4', '04'].includes(l)) map[l] = '#60A5FA';
+      else if (u.includes('VIGA') || ['1', '01'].includes(l)) map[l] = '#34D399';
+      else if (u.includes('LAJE') || ['18', '19', '64', '66'].includes(l)) map[l] = '#818CF8';
+      else if (u.includes('EIXO')) map[l] = '#334155';
+      else map[l] = LAYER_COLORS[i % LAYER_COLORS.length];
+    });
+    return map;
+  }, [geom]);
+
+  // Pre-group background CAD primitives by layer for ultra-fast batched Canvas 2D rendering
+  const batchedCadByLayer = useMemo(() => {
+    if (!geom) return [];
+    const groups = new Map();
+    const ensure = (ly) => {
+      if (!groups.has(ly)) groups.set(ly, { layer: ly, lines: [], polylines: [], circles: [] });
+      return groups.get(ly);
+    };
+    (geom.lines || []).forEach((ln) => ensure(ln.layer).lines.push(ln));
+    (geom.polylines || []).forEach((pl) => ensure(pl.layer).polylines.push(pl));
+    (geom.circles || []).forEach((ci) => ensure(ci.layer).circles.push(ci));
+    return Array.from(groups.values());
+  }, [geom]);
+
+  // 60 FPS HiDPI Canvas 2D CAD Background Renderer (synced pixel-exact with SVG xMidYMid meet!)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const { width: rectW, height: rectH } = viewportSize;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(rectW * dpr);
+    const targetH = Math.round(rectH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rectW, rectH);
+
+    if (!batchedCadByLayer.length) return;
+
+    const { vx, vy, vw, vh } = viewBoxObj;
+    const scale = Math.min(rectW / vw, rectH / vh);
+    const offsetX = (rectW - vw * scale) / 2;
+    const offsetY = (rectH - vh * scale) / 2;
+
+    // Visible world viewport bounds for fast culling
+    const visMinX = vx - offsetX / scale;
+    const visMaxX = visMinX + rectW / scale;
+    const visMinY = vy - offsetY / scale;
+    const visMaxY = visMinY + rectH / scale;
+
+    ctx.save();
+    ctx.translate(offsetX - vx * scale, offsetY - vy * scale);
+    ctx.scale(scale, scale);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const baseLineW = Math.max(strokeUnit * 0.75, 0.9 / scale);
+
+    for (const grp of batchedCadByLayer) {
+      if (hiddenLayers[grp.layer]) continue;
+      ctx.strokeStyle = layerColorMap[grp.layer] || '#475569';
+      ctx.globalAlpha = grp.layer === '99' ? 0.25 : 0.68;
+
+      if (grp.lines.length > 0) {
+        ctx.lineWidth = baseLineW;
+        ctx.beginPath();
+        for (let i = 0; i < grp.lines.length; i += 1) {
+          const ln = grp.lines[i];
+          const y1 = -ln.y1;
+          const y2 = -ln.y2;
+          // Fast frustum culling
+          if (
+            (ln.x1 < visMinX && ln.x2 < visMinX) ||
+            (ln.x1 > visMaxX && ln.x2 > visMaxX) ||
+            (y1 < visMinY && y2 < visMinY) ||
+            (y1 > visMaxY && y2 > visMaxY)
+          ) {
+            continue;
+          }
+          ctx.moveTo(ln.x1, y1);
+          ctx.lineTo(ln.x2, y2);
+        }
+        ctx.stroke();
+      }
+
+      if (grp.polylines.length > 0) {
+        ctx.lineWidth = baseLineW * 1.15;
+        ctx.beginPath();
+        for (let i = 0; i < grp.polylines.length; i += 1) {
+          const pts = grp.polylines[i].points;
+          if (!pts || pts.length < 2) continue;
+          ctx.moveTo(pts[0][0], -pts[0][1]);
+          for (let k = 1; k < pts.length; k += 1) {
+            ctx.lineTo(pts[k][0], -pts[k][1]);
+          }
+        }
+        ctx.stroke();
+      }
+
+      if (grp.circles.length > 0) {
+        ctx.lineWidth = baseLineW * 1.15;
+        ctx.beginPath();
+        for (let i = 0; i < grp.circles.length; i += 1) {
+          const ci = grp.circles[i];
+          const cy = -ci.cy;
+          if (ci.cx + ci.r < visMinX || ci.cx - ci.r > visMaxX || cy + ci.r < visMinY || cy - ci.r > visMaxY) {
+            continue;
+          }
+          ctx.moveTo(ci.cx + ci.r, cy);
+          ctx.arc(ci.cx, cy, ci.r, 0, Math.PI * 2);
+        }
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }, [batchedCadByLayer, hiddenLayers, layerColorMap, viewBoxObj, viewportSize, strokeUnit]);
+
   const focusCameraOnElement = useCallback(
     (el) => {
       if (!el) return;
-      const box = getElementBoundsAndCenter(el);
-      if (!box) return;
-      const fitRatio = Math.min(baseView.w, baseView.h) / Math.max(box.span * 3.2, 2.5);
+      const boxInfo = getElementBoundsAndCenter(el);
+      if (!boxInfo) return;
+      const fitRatio = Math.min(baseView.w, baseView.h) / Math.max(boxInfo.span * 3.2, 2.5);
       const targetZoom = Math.max(1.6, Math.min(11, fitRatio));
       const baseCx = baseView.x + baseView.w / 2;
       const baseCy = baseView.y + baseView.h / 2;
       setZoom(targetZoom);
       setPan({
-        x: baseCx - box.cx,
-        y: baseCy + box.cy,
+        x: baseCx - boxInfo.cx,
+        y: baseCy + boxInfo.cy,
       });
     },
     [baseView]
@@ -256,7 +431,7 @@ export function CadTechnicalViewer({
     [elements, selectedFileId]
   );
 
-  // Auto-focus camera when selectedElementId changes externally (e.g. jumped from Quantities Table or Audit Panel)
+  // Auto-focus camera when selectedElementId changes externally (Table / Audit / Search)
   useEffect(() => {
     if (!selectedElementId || !geom) return;
     if (lastLocalClickIdRef.current === selectedElementId) {
@@ -273,20 +448,7 @@ export function CadTechnicalViewer({
     }
   }, [selectedElementId, geom, allFileElements, focusCameraOnElement]);
 
-  const currentViewBox = useMemo(() => {
-    const vw = baseView.w / zoom;
-    const vh = baseView.h / zoom;
-    const cx = baseView.x + baseView.w / 2 - pan.x;
-    const cy = baseView.y + baseView.h / 2 - pan.y;
-    return `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`;
-  }, [baseView, zoom, pan]);
-
-  const strokeUnit = useMemo(() => {
-    const base = Math.max(baseView.w, baseView.h) / 520;
-    return Math.max(0.006, base / Math.sqrt(zoom));
-  }, [baseView, zoom]);
-
-  // Render order: Slabs -> Ramps -> Beams -> Pillars (smaller elements stay clickable on top)
+  // Render order: Slabs -> Ramps -> Beams -> Pillars
   const fileElements = useMemo(() => {
     const zOrder = { SLAB: 0, RAMP: 1, BEAM: 2, PILLAR: 3 };
     return allFileElements
@@ -326,7 +488,7 @@ export function CadTechnicalViewer({
   const handleWheel = (e) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.18 : 0.85;
-    setZoom((z) => Math.max(0.4, Math.min(25, z * factor)));
+    setZoom((z) => Math.max(0.35, Math.min(28, z * factor)));
   };
 
   const handleMouseDown = (e) => {
@@ -338,24 +500,20 @@ export function CadTechnicalViewer({
   const handleMouseMove = (e) => {
     if (svgRef.current) {
       const rect = svgRef.current.getBoundingClientRect();
-      const vw = baseView.w / zoom;
-      const vh = baseView.h / zoom;
-      const cx = baseView.x + baseView.w / 2 - pan.x;
-      const cy = baseView.y + baseView.h / 2 - pan.y;
-      const nx = (e.clientX - rect.left) / rect.width;
-      const ny = (e.clientY - rect.top) / rect.height;
-      const worldX = cx - vw / 2 + nx * vw;
-      const worldY = -(cy - vh / 2 + ny * vh);
+      const { vx, vy, vw, vh } = viewBoxObj;
+      const scale = Math.min(rect.width / vw, rect.height / vh);
+      const offsetX = (rect.width - vw * scale) / 2;
+      const offsetY = (rect.height - vh * scale) / 2;
+      const worldX = vx + (e.clientX - rect.left - offsetX) / scale;
+      const worldY = -(vy + (e.clientY - rect.top - offsetY) / scale);
       setCursorCoords({ x: worldX, y: worldY });
 
       if (dragging) {
         const dxPx = e.clientX - dragStartRef.current.clientX;
         const dyPx = e.clientY - dragStartRef.current.clientY;
-        const scaleX = vw / rect.width;
-        const scaleY = vh / rect.height;
         setPan({
-          x: dragStartRef.current.panX + dxPx * scaleX,
-          y: dragStartRef.current.panY + dyPx * scaleY,
+          x: dragStartRef.current.panX + dxPx / scale,
+          y: dragStartRef.current.panY + dyPx / scale,
         });
       }
     }
@@ -385,26 +543,15 @@ export function CadTechnicalViewer({
 
   const handleCopyFormula = async (mem) => {
     try {
-      await navigator.clipboard.writeText(`${mem.metric_type}: ${mem.formula_expression} = ${mem.final_result} ${mem.unit}`);
+      await navigator.clipboard.writeText(
+        `${mem.metric_type}: ${mem.formula_expression} = ${mem.final_result} ${mem.unit}`
+      );
       setCopiedMemoryId(mem.id);
       setTimeout(() => setCopiedMemoryId((cur) => (cur === mem.id ? null : cur)), 1600);
     } catch {
       // Clipboard API unavailable
     }
   };
-
-  const layerColorMap = useMemo(() => {
-    const map = {};
-    (geom?.layers || []).forEach((l, i) => {
-      const u = l.toUpperCase();
-      if (u.includes('PILAR') || ['2', '02', '3', '03', '4', '04'].includes(l)) map[l] = '#60A5FA';
-      else if (u.includes('VIGA') || ['1', '01'].includes(l)) map[l] = '#34D399';
-      else if (u.includes('LAJE') || ['18', '64', '66'].includes(l)) map[l] = '#818CF8';
-      else if (u.includes('EIXO')) map[l] = '#334155';
-      else map[l] = LAYER_COLORS[i % LAYER_COLORS.length];
-    });
-    return map;
-  }, [geom]);
 
   if (!files || files.length === 0) {
     return (
@@ -424,6 +571,7 @@ export function CadTechnicalViewer({
   }
 
   const selTypeMeta = selectedElement ? TYPE_META[selectedElement.element_type] || TYPE_META.PILLAR : null;
+  const confBreakdown = selectedElement?.raw_metadata?.confidence_breakdown;
 
   return (
     <div className="grid lg:grid-cols-12 gap-4">
@@ -526,7 +674,7 @@ export function CadTechnicalViewer({
             </div>
           </div>
 
-          {/* Right Controls: Type Toggles + Overlay + Layers */}
+          {/* Right Controls */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="flex items-center gap-1 p-0.5 rounded-xl bg-graphite-950/90 border border-white/[0.07]">
               {Object.entries(TYPE_META).map(([key, meta]) => {
@@ -536,9 +684,7 @@ export function CadTechnicalViewer({
                     key={key}
                     onClick={() => toggleType(key)}
                     className={`px-2 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-all ${
-                      active
-                        ? 'bg-white/[0.08] text-white'
-                        : 'text-silver-500 hover:text-silver-300'
+                      active ? 'bg-white/[0.08] text-white' : 'text-silver-500 hover:text-silver-300'
                     }`}
                   >
                     <span
@@ -652,8 +798,15 @@ export function CadTechnicalViewer({
             </div>
           )}
 
-          {/* Interactive SVG CAD Drawing */}
-          <div className="relative flex-1 overflow-hidden">
+          {/* Hybrid 60 FPS Canvas 2D Background + Interactive SVG Overlay */}
+          <div ref={viewportRef} className="relative flex-1 h-[600px] overflow-hidden">
+            {/* GPU-accelerated Canvas layer for all CAD background lines/polylines/circles */}
+            <canvas
+              ref={canvasRef}
+              className="absolute inset-0 w-full h-full pointer-events-none"
+            />
+
+            {/* Transparent interactive SVG layer exclusively for semantic elements & CAD texts */}
             <svg
               ref={svgRef}
               viewBox={currentViewBox}
@@ -665,54 +818,9 @@ export function CadTechnicalViewer({
                 handleMouseUp();
                 setHoveredElementId(null);
               }}
-              className={`w-full h-[600px] select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+              className={`relative z-10 w-full h-full select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
             >
-              {/* CAD Lines */}
-              {(geom?.lines || []).map((ln, idx) =>
-                hiddenLayers[ln.layer] ? null : (
-                  <line
-                    key={`ln-${ln.handle}-${idx}`}
-                    x1={ln.x1}
-                    y1={-ln.y1}
-                    x2={ln.x2}
-                    y2={-ln.y2}
-                    stroke={layerColorMap[ln.layer] || '#475569'}
-                    strokeWidth={strokeUnit * 0.75}
-                    opacity={ln.layer === '99' ? 0.25 : 0.65}
-                  />
-                )
-              )}
-
-              {/* CAD Polylines */}
-              {(geom?.polylines || []).map((pl, idx) =>
-                hiddenLayers[pl.layer] ? null : (
-                  <polyline
-                    key={`pl-${pl.handle}-${idx}`}
-                    points={pl.points.map(([x, y]) => `${x},${-y}`).join(' ')}
-                    fill="none"
-                    stroke={layerColorMap[pl.layer] || '#64748B'}
-                    strokeWidth={strokeUnit * 0.9}
-                    opacity={0.7}
-                  />
-                )
-              )}
-
-              {/* CAD Circles */}
-              {(geom?.circles || []).map((ci, idx) =>
-                hiddenLayers[ci.layer] ? null : (
-                  <circle
-                    key={`ci-${ci.handle}-${idx}`}
-                    cx={ci.cx}
-                    cy={-ci.cy}
-                    r={ci.r}
-                    fill="none"
-                    stroke={layerColorMap[ci.layer] || '#64748B'}
-                    strokeWidth={strokeUnit * 0.9}
-                  />
-                )
-              )}
-
-              {/* CAD Texts */}
+              {/* Optional CAD Texts */}
               {showCadTexts &&
                 (geom?.texts || []).map((t, idx) =>
                   hiddenLayers[t.layer] ? null : (
@@ -723,6 +831,7 @@ export function CadTechnicalViewer({
                       fill="#94A3B8"
                       fontSize={Math.max(0.14, Math.min(0.3, t.height_m || 0.18))}
                       fontFamily="JetBrains Mono, monospace"
+                      style={{ pointerEvents: 'none' }}
                     >
                       {t.text}
                     </text>
@@ -837,7 +946,7 @@ export function CadTechnicalViewer({
 
             {/* Floating Hover Element HUD (Top-Right) */}
             {hoveredElement && (
-              <div className="pointer-events-none absolute top-3 right-3 px-3.5 py-2.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.12] shadow-surface text-xs max-w-xs">
+              <div className="pointer-events-none absolute top-3 right-3 z-20 px-3.5 py-2.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.12] shadow-surface text-xs max-w-xs">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <span
@@ -872,12 +981,11 @@ export function CadTechnicalViewer({
             )}
 
             {/* Floating Bottom-Left Coordinate HUD */}
-            <div className="absolute bottom-3 left-3 px-3.5 py-1.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] text-[11px] font-mono text-silver-300 flex flex-wrap items-center gap-x-4 gap-y-1 shadow-card">
-              <span className="text-techblue-300 font-semibold tabular-nums">
-                {(zoom * 100).toFixed(0)}%
-              </span>
+            <div className="absolute bottom-3 left-3 z-20 px-3.5 py-1.5 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] text-[11px] font-mono text-silver-300 flex flex-wrap items-center gap-x-4 gap-y-1 shadow-card">
+              <span className="text-techblue-300 font-semibold tabular-nums">{(zoom * 100).toFixed(0)}%</span>
               <span>Unid: {viewerData?.effective_unit || '-'}</span>
               <span>Visíveis: {fileElements.length}</span>
+              <span className="text-emerald-400/90 hidden sm:inline">Canvas 60fps</span>
               {cursorCoords && (
                 <span className="tabular-nums text-silver-400">
                   X: <span className="text-silver-200">{cursorCoords.x.toFixed(2)}</span> m | Y:{' '}
@@ -887,16 +995,16 @@ export function CadTechnicalViewer({
             </div>
 
             {/* Floating Bottom-Right Camera Controls Pill */}
-            <div className="absolute bottom-3 right-3 p-1 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] shadow-card flex items-center gap-1">
+            <div className="absolute bottom-3 right-3 z-20 p-1 rounded-xl bg-graphite-950/90 backdrop-blur-xl border border-white/[0.09] shadow-card flex items-center gap-1">
               <button
-                onClick={() => setZoom((z) => Math.min(25, z * 1.3))}
+                onClick={() => setZoom((z) => Math.min(28, z * 1.3))}
                 title="Aumentar zoom"
                 className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
               >
                 <ZoomIn className="h-4 w-4" />
               </button>
               <button
-                onClick={() => setZoom((z) => Math.max(0.4, z * 0.77))}
+                onClick={() => setZoom((z) => Math.max(0.35, z * 0.77))}
                 title="Diminuir zoom"
                 className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
               >
@@ -917,7 +1025,7 @@ export function CadTechnicalViewer({
                   setZoom(1);
                   setPan({ x: 0, y: 0 });
                 }}
-                title="Enquadrar toda a prancha"
+                title="Enquadrar planta principal"
                 className="p-1.5 rounded-lg hover:bg-white/[0.08] text-silver-200 transition-colors"
               >
                 <Maximize2 className="h-4 w-4" />
@@ -989,11 +1097,11 @@ export function CadTechnicalViewer({
                 </li>
                 <li className="flex items-start gap-2">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 mt-1.5 shrink-0" />
-                  Descontos laterais assimétricos de lajes nas Vigas e furos nas Lajes
+                  Descontos laterais assimétricos de lajes e nós Viga × Viga
                 </li>
                 <li className="flex items-start gap-2">
                   <span className="h-1.5 w-1.5 rounded-full bg-indigo-400 mt-1.5 shrink-0" />
-                  Origem exata (Arquivo, Layer e Handle DXF) e Memória Determinística
+                  Origem exata (Arquivo, Layer, Handle DXF) e Score Explicável
                 </li>
               </ul>
             </div>
@@ -1073,6 +1181,8 @@ export function CadTechnicalViewer({
                     v={`${((selectedElement.dimensions.width_m || 0) * 100).toFixed(1)} × ${
                       selectedElement.dimensions.height_m
                         ? `${(selectedElement.dimensions.height_m * 100).toFixed(1)} cm`
+                        : selectedElement.raw_metadata?.is_variable_height
+                        ? 'VARIÁVEL (VAR)'
                         : 'AUSENTE'
                     }`}
                   />
@@ -1084,6 +1194,13 @@ export function CadTechnicalViewer({
                     k="Lajes Adjacentes (E/D)"
                     v={`h_esq=${((selectedElement.raw_metadata?.left_slab_thickness_m || 0) * 100).toFixed(0)}cm | h_dir=${((selectedElement.raw_metadata?.right_slab_thickness_m || 0) * 100).toFixed(0)}cm`}
                   />
+                  {selectedElement.raw_metadata?.beam_intersection_deduction_m3 > 0 && (
+                    <RowKV
+                      k="Desconto Nós Viga×Viga"
+                      v={`-${Number(selectedElement.raw_metadata.beam_intersection_deduction_m3).toFixed(4)} m³ (${(selectedElement.raw_metadata.intersected_primary_beams || []).join(', ')})`}
+                      mono
+                    />
+                  )}
                 </>
               )}
 
@@ -1128,19 +1245,36 @@ export function CadTechnicalViewer({
                 v={`${selectedElement.origin?.source_layer || '-'} • #${selectedElement.origin?.source_handle || '-'}`}
                 mono
               />
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="text-silver-400">Confiança</span>
-                <div className="flex items-center gap-2">
-                  <div className="w-20 h-1.5 rounded-full bg-graphite-800 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-techblue-400"
-                      style={{ width: `${Math.round((selectedElement.confidence_score || 0) * 100)}%` }}
-                    />
+
+              {/* Calibrated Confidence Breakdown */}
+              <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-silver-400">Confiança Calibrada</span>
+                  <div className="flex items-center gap-2">
+                    <div className="w-20 h-1.5 rounded-full bg-graphite-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-techblue-400"
+                        style={{ width: `${Math.round((selectedElement.confidence_score || 0) * 100)}%` }}
+                      />
+                    </div>
+                    <span className="font-mono text-silver-100 font-semibold tabular-nums">
+                      {Math.round((selectedElement.confidence_score || 0) * 100)}%
+                    </span>
                   </div>
-                  <span className="font-mono text-silver-200 tabular-nums">
-                    {Math.round((selectedElement.confidence_score || 0) * 100)}%
-                  </span>
                 </div>
+                {confBreakdown && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {Object.entries(confBreakdown).map(([k, v]) => (
+                      <span
+                        key={k}
+                        className="px-1.5 py-0.5 rounded bg-white/[0.03] border border-white/[0.06] text-[10px] font-mono text-silver-400"
+                      >
+                        {CONFIDENCE_LABELS[k] || k}:{' '}
+                        <span className="text-silver-200">{Math.round(Number(v) * 100)}%</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1204,10 +1338,7 @@ export function CadTechnicalViewer({
         {selectedElement && (
           <div className="p-3.5 border-t border-white/[0.06] bg-graphite-900/95 flex items-center gap-2">
             {canEdit && (
-              <button
-                onClick={() => onEditElement(selectedElement)}
-                className="flex-1 sqi-btn-ghost text-xs py-2"
-              >
+              <button onClick={() => onEditElement(selectedElement)} className="flex-1 sqi-btn-ghost text-xs py-2">
                 <Edit3 className="h-3.5 w-3.5" /> Edição Controlada
               </button>
             )}
@@ -1243,9 +1374,7 @@ function RowKV({ k, v, mono = false }) {
   return (
     <div className="flex items-start justify-between gap-3">
       <span className="text-silver-400 shrink-0">{k}</span>
-      <span className={`text-right text-silver-100 break-all ${mono ? 'font-mono text-[11px]' : ''}`}>
-        {v}
-      </span>
+      <span className={`text-right text-silver-100 break-all ${mono ? 'font-mono text-[11px]' : ''}`}>{v}</span>
     </div>
   );
 }

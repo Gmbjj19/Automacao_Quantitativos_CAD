@@ -61,7 +61,7 @@ export function AppShell({ activeRoute, onNavigate, children }) {
           <div className="mt-3.5 flex items-center justify-between text-[11px] bg-graphite-950/80 border border-white/[0.07] rounded-lg px-2.5 py-1.5">
             <span className="flex items-center gap-1.5 text-emerald-400 font-medium">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Motor v1.1
+              Motor v2.0
             </span>
             <span className="font-mono text-[10px] text-silver-400">
               {integration.mode === 'base44_hybrid' ? 'Base44 Cloud' : 'DXF / DWG'}

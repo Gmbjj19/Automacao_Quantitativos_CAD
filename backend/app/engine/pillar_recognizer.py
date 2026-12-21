@@ -1,11 +1,15 @@
-"""High-Performance Deterministic Structural Pillar Recognizer (STRtree indexed).
+"""High-Performance Deterministic Structural Pillar Recognizer (v2.0).
 
-Supports named CAD layers (EST-PILARES, S-COLS) and Brazilian TQS numeric layers:
-- Automatic merging of touching SEGUE (Layer 3) + MORRE (Layer 4) section-reduction polygons
-  into a single unified column rising from below (matching declared section e.g. 25/165).
-- Distinguishes transition pillars (MORRE below slab vs NASCE above slab at the same node).
-- Identifies side-margin scaled detail drawings (e.g. 1.5x enlarged detail boxes off the main plan)
-  so real elevator shear cores are never double-counted.
+Upgrades over v1.1:
+- Order-independent merging of touching TQS Layer 3 (SEGUE) + Layer 4 (MORRE)
+  section-reduction polygons BEFORE text matching (eliminates duplicate geometry
+  and section mismatch artifacts regardless of DXF entity order).
+- Margin detail viewport exclusion via `parse_result.excluded_detail_handles`.
+- Expanded Brazilian structural pillar tag taxonomy (P, PIL, PT, PC, PA, PB, PE, PM).
+- Global 1-to-1 Minimum-Cost Bipartite Assignment (Hungarian) for Tag <-> Pillar
+  and Section Dimension <-> Pillar with LEADER callout tracing.
+- Strict layer hygiene in TQS (never borrows architectural Layer 99 dimensions).
+- Explainable calibrated multi-factor confidence breakdown.
 """
 
 from __future__ import annotations
@@ -19,8 +23,10 @@ from shapely.geometry import Point, Polygon, box
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
+from app.engine.bipartite import solve_bipartite_matching
 from app.engine.dxf_parser import (
     DxfParseResult,
+    ExtractedLeader,
     ExtractedText,
     TQS_PILLAR_LAYER_CONTINUITY,
     is_pillar_layer,
@@ -29,8 +35,9 @@ from app.engine.dxf_parser import (
 from app.models.project import DEFAULT_MEASUREMENT_CRITERIA
 
 
-_PILLAR_TAG_RE = re.compile(r"\b(P(?:IL)?[-_ ]?\d{1,4}[A-Z]?)\b", re.IGNORECASE)
-_RECT_DIM_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*[xX×/]\s*(\d+(?:[.,]\d+)?)")
+_PILLAR_TAG_RE = re.compile(r"\b(P(?:IL|[TCEABM])?[-_ ]?\d{1,4}[A-Z]?)\b", re.IGNORECASE)
+_DETAIL_TEXT_RE = re.compile(r"(?:\bDET\.?|\bBLOCO\s+PARA\b|\bCORTE\b|\bAMPLIA[ÇC][ÃA]O\b)", re.IGNORECASE)
+_RECT_DIM_RE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*[xX×/]\s*(\d+(?:[.,]\d+)?)(?!\d)")
 _DIAM_DIM_RE = re.compile(r"(?:Ø|ø|D=|DIAM\.?\s*)(\d+(?:[.,]\d+)?)", re.IGNORECASE)
 _HEIGHT_RE = re.compile(r"\bH\s*=\s*(\d+(?:[.,]\d+)?)\s*(cm|mm|m)?\b", re.IGNORECASE)
 
@@ -61,13 +68,38 @@ class RecognizedPillar:
     had_geometry_repair: bool = False
 
 
+@dataclass
+class _PillarCandidate:
+    idx: int
+    polygon_m: Polygon
+    is_circle: bool
+    circle_center: tuple[float, float] | None
+    circle_radius: float | None
+    subtype: str
+    continuity: str
+    width_m: float | None
+    length_m: float | None
+    diameter_m: float | None
+    section_area_m2: float
+    perimeter_m: float
+    source_layer: str
+    source_handle: str
+    on_pillar_layer: bool
+    source_entity_type: str
+    had_geometry_repair: bool
+    section_reduction_merged: bool = False
+    merged_parts_count: int = 1
+
+
 def _normalize_tag(raw_tag: str) -> str:
-    cleaned = re.sub(r"^PIL", "P", raw_tag.upper().replace(" ", "").replace("-", "").replace("_", ""))
-    match = re.match(r"^P(\d+)([A-Z]?)$", cleaned)
+    cleaned = raw_tag.upper().replace(" ", "").replace("-", "").replace("_", "")
+    cleaned = re.sub(r"^PIL", "P", cleaned)
+    match = re.match(r"^(P[TCEABM]?)(\d+)([A-Z]?)$", cleaned)
     if match:
-        num = int(match.group(1))
-        suffix = match.group(2)
-        return f"P{num:02d}{suffix}"
+        prefix = match.group(1)
+        num = int(match.group(2))
+        suffix = match.group(3)
+        return f"{prefix}{num:02d}{suffix}"
     return cleaned
 
 
@@ -81,64 +113,6 @@ def _normalize_declared_dim_to_m(val: float) -> float:
     if val >= 5.0:
         return round(val / 100.0, 4)
     return round(val, 4)
-
-
-def _parse_pillar_metadata_from_texts(
-    texts: list[ExtractedText],
-    default_continuity: str = "INDEFINIDO",
-) -> dict[str, Any]:
-    tag: str | None = None
-    raw_tag: str | None = None
-    continuity = default_continuity
-    declared_dims: dict[str, float] = {}
-    inline_height_m: float | None = None
-
-    for t in texts:
-        m = _PILLAR_TAG_RE.search(t.text)
-        if m and tag is None:
-            raw_tag = m.group(1)
-            tag = _normalize_tag(raw_tag)
-
-        upper = t.text.upper()
-        if "NASCE" in upper or "(N)" in upper or re.search(r"\bNAS\.?\b", upper):
-            continuity = "NASCE"
-        elif "MORRE" in upper or "(M)" in upper or re.search(r"\bMOR\.?\b", upper):
-            continuity = "MORRE"
-        elif "SEGUE" in upper or "(S)" in upper or re.search(r"\bSEG\.?\b", upper):
-            continuity = "SEGUE"
-
-        dm = _DIAM_DIM_RE.search(t.text)
-        if dm and "diameter_m" not in declared_dims:
-            declared_dims["diameter_m"] = _normalize_declared_dim_to_m(_parse_number(dm.group(1)))
-
-        rm = _RECT_DIM_RE.search(t.text)
-        if rm and "width_m" not in declared_dims:
-            if t.layer != "11":
-                d1 = _normalize_declared_dim_to_m(_parse_number(rm.group(1)))
-                d2 = _normalize_declared_dim_to_m(_parse_number(rm.group(2)))
-                declared_dims["width_m"] = min(d1, d2)
-                declared_dims["length_m"] = max(d1, d2)
-
-        hm = _HEIGHT_RE.search(t.text)
-        if hm and inline_height_m is None:
-            if t.layer != "13":
-                hv = _parse_number(hm.group(1))
-                unit = (hm.group(2) or "").lower()
-                if unit == "mm" or (not unit and hv >= 1000):
-                    inline_height_m = round(hv / 1000.0, 4)
-                elif unit == "cm" or (not unit and hv >= 50):
-                    inline_height_m = round(hv / 100.0, 4)
-                elif hv >= 1.5:
-                    inline_height_m = round(hv, 4)
-
-    return {
-        "tag": tag,
-        "raw_tag": raw_tag,
-        "continuity": continuity,
-        "declared_dims_m": declared_dims,
-        "inline_height_m": inline_height_m,
-        "matched_texts": [f"[{t.layer}] {t.text}" for t in texts],
-    }
 
 
 def _classify_polygon(poly: Polygon) -> tuple[str, float | None, float | None, float | None]:
@@ -174,155 +148,168 @@ def _classify_polygon(poly: Polygon) -> tuple[str, float | None, float | None, f
     return "POLYGONAL", w, l, None
 
 
-class _SpatialTextIndex:
-    """STRtree-backed O(log M) spatial query index for CAD text annotations."""
+def _merge_tqs_section_reductions_candidates(candidates: list[_PillarCandidate]) -> list[_PillarCandidate]:
+    """Order-independent merge of touching TQS Layer 3 (SEGUE) + Layer 4 (MORRE) parts into 1 column."""
+    if len(candidates) <= 1:
+        return candidates
 
-    def __init__(self, texts: list[ExtractedText], is_tqs: bool):
-        self.texts = texts
-        self.is_tqs = is_tqs
-        self.points = [Point(t.position_m[0], t.position_m[1]) for t in texts]
-        self.tree = STRtree(self.points) if self.points else None
-
-    def find_nearby(self, poly: Polygon, search_radius_m: float) -> list[ExtractedText]:
-        if self.tree is None:
-            return []
-
-        minx, miny, maxx, maxy = poly.bounds
-        query_box = box(minx - search_radius_m, miny - search_radius_m, maxx + search_radius_m, maxy + search_radius_m)
-        candidate_indices = self.tree.query(query_box)
-        if len(candidate_indices) == 0:
-            return []
-
-        centroid = poly.centroid
-        tag_candidates: list[tuple[float, ExtractedText]] = []
-        dim_candidates: list[tuple[float, ExtractedText]] = []
-        other_candidates: list[tuple[float, ExtractedText]] = []
-
-        for idx in candidate_indices:
-            txt = self.texts[int(idx)]
-            pt = self.points[int(idx)]
-            dist = 0.0 if poly.contains(pt) else float(poly.distance(pt))
-            if dist > search_radius_m:
-                continue
-
-            has_ptag = bool(_PILLAR_TAG_RE.search(txt.text))
-            if self.is_tqs and txt.layer == "9" and has_ptag:
-                tag_candidates.append((dist - 0.5, txt))
-            elif has_ptag:
-                tag_candidates.append((dist, txt))
-            elif self.is_tqs and txt.layer == "12":
-                dim_candidates.append((dist, txt))
-            elif _RECT_DIM_RE.search(txt.text) or _DIAM_DIM_RE.search(txt.text) or _HEIGHT_RE.search(txt.text):
-                if not (self.is_tqs and txt.layer in ("11", "13")):
-                    dim_candidates.append((dist, txt))
-            else:
-                other_candidates.append((dist, txt))
-
-        selected: list[ExtractedText] = []
-        if tag_candidates:
-            tag_candidates.sort(key=lambda x: (x[0], centroid.distance(Point(x[1].position_m))))
-            best_tag = tag_candidates[0][1]
-            selected.append(best_tag)
-
-            if dim_candidates:
-                tag_pt = Point(best_tag.position_m)
-                dim_candidates.sort(key=lambda x: (tag_pt.distance(Point(x[1].position_m)), x[0]))
-                if tag_pt.distance(Point(dim_candidates[0][1].position_m)) <= 1.2:
-                    selected.append(dim_candidates[0][1])
-        elif dim_candidates:
-            dim_candidates.sort(key=lambda x: x[0])
-            selected.append(dim_candidates[0][1])
-
-        if other_candidates and len(selected) < 3:
-            other_candidates.sort(key=lambda x: x[0])
-            for dist, ot in other_candidates[:1]:
-                if dist <= 0.6:
-                    selected.append(ot)
-
-        return selected
-
-
-def _merge_tqs_section_reductions(pillars: list[RecognizedPillar]) -> list[RecognizedPillar]:
-    """Merge touching TQS Layer 3 (SEGUE) + Layer 4 (MORRE) parts of a section-reduced column into 1 column."""
-    if len(pillars) <= 1:
-        return pillars
-
-    polys = [p.polygon_m for p in pillars]
+    polys = [c.polygon_m for c in candidates]
     tree = STRtree(polys)
-    absorbed: set[int] = set()
-    merged_list: list[RecognizedPillar] = []
 
-    for i, p in enumerate(pillars):
+    # Pass 1: find all SEGUE -> touching MORRE partners regardless of iteration order
+    merge_map: dict[int, list[int]] = {}
+    absorbed: set[int] = set()
+
+    for i, c in enumerate(candidates):
+        if c.continuity != "SEGUE" or c.is_circle:
+            continue
+        partners: list[int] = []
+        for j_raw in tree.query(c.polygon_m.buffer(0.04)):
+            j = int(j_raw)
+            if j == i or j in absorbed:
+                continue
+            other = candidates[j]
+            if other.continuity != "MORRE" or other.is_circle:
+                continue
+            # Touching (sharing an edge/shoulder) without overlapping interior (overlap would be MORRE+NASCE)
+            dist = float(c.polygon_m.distance(other.polygon_m))
+            if dist <= 0.03:
+                inter_area = float(c.polygon_m.intersection(other.polygon_m).area)
+                min_area = min(c.section_area_m2, other.section_area_m2)
+                if min_area > 0 and (inter_area / min_area) < 0.25:
+                    partners.append(j)
+        if partners:
+            parts = [c.polygon_m] + [candidates[j].polygon_m for j in partners]
+            unified = unary_union(parts)
+            if isinstance(unified, Polygon) and unified.is_valid and unified.area > 1e-5:
+                merge_map[i] = partners
+                for j in partners:
+                    absorbed.add(j)
+
+    # Pass 2: build unified list cleanly skipping every absorbed MORRE index
+    result: list[_PillarCandidate] = []
+    for i, c in enumerate(candidates):
         if i in absorbed:
             continue
-        if p.continuity == "SEGUE":
-            # Look for touching MORRE shoulder(s) belonging to the same physical column
-            partners: list[int] = []
-            for j_raw in tree.query(p.polygon_m.buffer(0.04)):
-                j = int(j_raw)
-                if j == i or j in absorbed:
-                    continue
-                cand = pillars[j]
-                if cand.continuity != "MORRE":
-                    continue
-                if p.polygon_m.distance(cand.polygon_m) <= 0.03:
-                    # Compatible tag (same tag or one untagged)
-                    if not p.tag or not cand.tag or p.tag == cand.tag:
-                        partners.append(j)
+        if i in merge_map:
+            partners = merge_map[i]
+            parts = [c.polygon_m] + [candidates[j].polygon_m for j in partners]
+            unified = unary_union(parts)
+            subtype, w, l, diam = _classify_polygon(unified)
+            merged_handles = "+".join([c.source_handle] + [candidates[j].source_handle for j in partners])
+            result.append(
+                _PillarCandidate(
+                    idx=len(result),
+                    polygon_m=unified,
+                    is_circle=False,
+                    circle_center=None,
+                    circle_radius=None,
+                    subtype=subtype,
+                    continuity="SEGUE",
+                    width_m=w,
+                    length_m=l,
+                    diameter_m=diam,
+                    section_area_m2=round(float(unified.area), 6),
+                    perimeter_m=round(float(unified.length), 6),
+                    source_layer=f"{c.source_layer}+4",
+                    source_handle=merged_handles,
+                    on_pillar_layer=True,
+                    source_entity_type=c.source_entity_type,
+                    had_geometry_repair=c.had_geometry_repair,
+                    section_reduction_merged=True,
+                    merged_parts_count=1 + len(partners),
+                )
+            )
+        else:
+            c.idx = len(result)
+            result.append(c)
 
-            if partners:
-                parts = [p.polygon_m] + [pillars[j].polygon_m for j in partners]
-                unified = unary_union(parts)
-                if isinstance(unified, Polygon) and unified.is_valid and unified.area > 1e-5:
-                    for j in partners:
-                        absorbed.add(j)
-                    subtype, w, l, diam = _classify_polygon(unified)
-                    minx, miny, maxx, maxy = unified.bounds
-                    centroid = unified.centroid
-                    merged_tag = p.tag or next((pillars[j].tag for j in partners if pillars[j].tag), None)
-                    merged_decl = p.declared_dims_m or next((pillars[j].declared_dims_m for j in partners if pillars[j].declared_dims_m), {})
-                    merged_handles = "+".join([p.source_handle] + [pillars[j].source_handle for j in partners])
-                    meta = dict(p.raw_metadata)
-                    meta["section_reduction_merged"] = True
-                    meta["merged_parts_count"] = 1 + len(partners)
-                    meta["merged_handles"] = merged_handles
+    return result
 
-                    merged_list.append(
-                        RecognizedPillar(
-                            temp_id=p.temp_id,
-                            tag=merged_tag,
-                            raw_tag_text=p.raw_tag_text,
-                            subtype=subtype,
-                            continuity="SEGUE",
-                            width_m=w,
-                            length_m=l,
-                            diameter_m=diam,
-                            height_m=p.height_m,
-                            height_source=p.height_source,
-                            section_area_m2=round(float(unified.area), 6),
-                            perimeter_m=round(float(unified.length), 6),
-                            level_start_m=p.level_start_m,
-                            level_end_m=p.level_end_m,
-                            source_layer=f"{p.source_layer}+4",
-                            source_handle=merged_handles,
-                            confidence_score=0.98,
-                            polygon_m=unified,
-                            geometry_json={
-                                "kind": "polygon",
-                                "points": [[round(x, 4), round(y, 4)] for x, y in unified.exterior.coords],
-                                "centroid": [round(centroid.x, 4), round(centroid.y, 4)],
-                                "bounds": [round(minx, 4), round(miny, 4), round(maxx, 4), round(maxy, 4)],
-                            },
-                            declared_dims_m=merged_decl,
-                            raw_metadata=meta,
-                            had_geometry_repair=p.had_geometry_repair,
-                        )
-                    )
-                    continue
 
-        merged_list.append(p)
+def _build_leader_links(
+    candidates: list[_PillarCandidate],
+    texts: list[ExtractedText],
+    leaders: list[ExtractedLeader],
+) -> set[tuple[int, int]]:
+    """Map `(candidate_idx, text_idx)` pairs explicitly connected by CAD LEADER/callout lines."""
+    if not candidates or not texts or not leaders:
+        return set()
 
-    return merged_list
+    cand_polys = [c.polygon_m for c in candidates]
+    cand_tree = STRtree(cand_polys)
+    txt_pts = [Point(t.position_m[0], t.position_m[1]) for t in texts]
+    txt_tree = STRtree(txt_pts)
+
+    links: set[tuple[int, int]] = set()
+    for ldr in leaders:
+        p_start = Point(ldr.start_m[0], ldr.start_m[1])
+        p_end = Point(ldr.end_m[0], ldr.end_m[1])
+
+        # Try both orientations (start->pillar, end->text) and (end->pillar, start->text)
+        for p_geom, p_txt in ((p_start, p_end), (p_end, p_start)):
+            c_hits = [
+                int(ci)
+                for ci in cand_tree.query(p_geom.buffer(0.35))
+                if cand_polys[int(ci)].distance(p_geom) <= 0.35
+            ]
+            if not c_hits:
+                continue
+            t_hits = [
+                int(ti)
+                for ti in txt_tree.query(p_txt.buffer(0.75))
+                if txt_pts[int(ti)].distance(p_txt) <= 0.75
+            ]
+            if not t_hits:
+                continue
+            best_c = min(c_hits, key=lambda ci: cand_polys[ci].distance(p_geom))
+            for ti in t_hits:
+                links.add((best_c, ti))
+    return links
+
+
+def _extract_declared_dims(text_str: str) -> dict[str, float]:
+    dims: dict[str, float] = {}
+    dm = _DIAM_DIM_RE.search(text_str)
+    if dm:
+        val = _normalize_declared_dim_to_m(_parse_number(dm.group(1)))
+        if 0.08 <= val <= 4.0:
+            dims["diameter_m"] = val
+            return dims
+    rm = _RECT_DIM_RE.search(text_str)
+    if rm:
+        d1 = _normalize_declared_dim_to_m(_parse_number(rm.group(1)))
+        d2 = _normalize_declared_dim_to_m(_parse_number(rm.group(2)))
+        if 0.08 <= min(d1, d2) <= 5.0 and 0.08 <= max(d1, d2) <= 12.0:
+            dims["width_m"] = min(d1, d2)
+            dims["length_m"] = max(d1, d2)
+    return dims
+
+
+def _extract_inline_height(text_str: str) -> float | None:
+    hm = _HEIGHT_RE.search(text_str)
+    if not hm:
+        return None
+    hv = _parse_number(hm.group(1))
+    unit = (hm.group(2) or "").lower()
+    if unit == "mm" or (not unit and hv >= 1000):
+        return round(hv / 1000.0, 4)
+    if unit == "cm" or (not unit and hv >= 50):
+        return round(hv / 100.0, 4)
+    if hv >= 1.5:
+        return round(hv, 4)
+    return None
+
+
+def _extract_continuity_word(text_str: str) -> str | None:
+    upper = text_str.upper()
+    if "NASCE" in upper or "(N)" in upper or re.search(r"\bNAS\.?\b", upper):
+        return "NASCE"
+    if "MORRE" in upper or "(M)" in upper or re.search(r"\bMOR\.?\b", upper):
+        return "MORRE"
+    if "SEGUE" in upper or "(S)" in upper or re.search(r"\bSEG\.?\b", upper):
+        return "SEGUE"
+    return None
 
 
 def recognize_pillars(
@@ -333,12 +320,13 @@ def recognize_pillars(
     level_end_m: float | None = None,
     criteria: dict[str, Any] | None = None,
 ) -> list[RecognizedPillar]:
-    """Recognize structural pillars deterministically using STRtree spatial indexing."""
+    """Recognize structural pillars deterministically with global bipartite matching & leader tracing."""
     cfg = dict(DEFAULT_MEASUREMENT_CRITERIA)
     if criteria:
         cfg.update(criteria)
 
     is_tqs = parse_result.is_tqs_convention
+    excluded_handles = parse_result.excluded_detail_handles or set()
     min_side = float(cfg.get("min_pillar_side_m", 0.10))
     max_side_filter = float(cfg.get("max_pillar_side_m", 4.0)) * 3.5
 
@@ -351,13 +339,12 @@ def recognize_pillars(
             resolved_floor_height = diff
             height_source_default = "FLOOR_ELEVATION_DELTA"
 
-    text_index = _SpatialTextIndex(parse_result.texts, is_tqs=is_tqs)
+    # 1. Gather geometric pillar candidates (excluding isolated margin detail viewports!)
+    candidates: list[_PillarCandidate] = []
 
-    recognized: list[RecognizedPillar] = []
-    idx = 0
-
-    # 1. Polygons
     for ext_poly in parse_result.polygons:
+        if ext_poly.handle in excluded_handles:
+            continue
         poly = ext_poly.polygon_m
         if poly.is_empty or poly.area <= 1e-5:
             continue
@@ -370,147 +357,365 @@ def recognize_pillars(
         if not on_pillar_layer and (span_x > max_side_filter or span_y > max_side_filter or max(span_x, span_y) < min_side * 0.6):
             continue
 
-        search_radius = max(1.4, min(3.0, max(span_x, span_y) * 2.2))
-        nearby_texts = text_index.find_nearby(poly, search_radius_m=search_radius)
-        default_cont = TQS_PILLAR_LAYER_CONTINUITY.get(norm_tqs_layer(ext_poly.layer), "INDEFINIDO") if is_tqs else "INDEFINIDO"
-        meta = _parse_pillar_metadata_from_texts(nearby_texts, default_continuity=default_cont)
-
-        if not on_pillar_layer and not meta["tag"]:
-            continue
-
         subtype, w, l, diam = _classify_polygon(poly)
-        idx += 1
-
-        eff_height = meta["inline_height_m"] if meta["inline_height_m"] is not None else resolved_floor_height
-        eff_height_source = "DXF_TEXT_ANNOTATION" if meta["inline_height_m"] is not None else height_source_default
-
-        confidence = 0.98 if (on_pillar_layer and meta["tag"]) else (0.88 if on_pillar_layer else 0.78)
-        if not ext_poly.is_valid:
-            confidence = round(confidence - 0.15, 2)
-
-        coords = [[round(x, 4), round(y, 4)] for x, y in poly.exterior.coords]
-        centroid = poly.centroid
-
-        recognized.append(
-            RecognizedPillar(
-                temp_id=f"rec_{idx}",
-                tag=meta["tag"],
-                raw_tag_text=meta["raw_tag"],
+        default_cont = (
+            TQS_PILLAR_LAYER_CONTINUITY.get(norm_tqs_layer(ext_poly.layer), "INDEFINIDO")
+            if is_tqs
+            else "INDEFINIDO"
+        )
+        candidates.append(
+            _PillarCandidate(
+                idx=len(candidates),
+                polygon_m=poly,
+                is_circle=False,
+                circle_center=None,
+                circle_radius=None,
                 subtype=subtype,
-                continuity=meta["continuity"],
+                continuity=default_cont,
                 width_m=w,
                 length_m=l,
                 diameter_m=diam,
-                height_m=eff_height,
-                height_source=eff_height_source,
                 section_area_m2=round(float(poly.area), 6),
                 perimeter_m=round(float(poly.length), 6),
-                level_start_m=eff_level_start,
-                level_end_m=level_end_m,
                 source_layer=ext_poly.layer,
                 source_handle=ext_poly.handle,
-                confidence_score=confidence,
-                polygon_m=poly,
-                geometry_json={
-                    "kind": "polygon",
-                    "points": coords,
-                    "centroid": [round(centroid.x, 4), round(centroid.y, 4)],
-                    "bounds": [round(minx, 4), round(miny, 4), round(maxx, 4), round(maxy, 4)],
-                },
-                declared_dims_m=meta["declared_dims_m"],
-                raw_metadata={
-                    "source_entity_type": ext_poly.source_entity_type,
-                    "matched_texts": meta["matched_texts"],
-                    "height_source": eff_height_source,
-                    "declared_dims_m": meta["declared_dims_m"],
-                },
+                on_pillar_layer=on_pillar_layer,
+                source_entity_type=ext_poly.source_entity_type,
                 had_geometry_repair=not ext_poly.is_valid,
             )
         )
 
-    # 2. Circles
     for ext_circle in parse_result.circles:
+        if ext_circle.handle in excluded_handles:
+            continue
         diam = round(2.0 * ext_circle.radius_m, 4)
         on_pillar_layer = is_pillar_layer(ext_circle.layer, is_tqs)
-
         if is_tqs and not on_pillar_layer:
             continue
         if not on_pillar_layer and (diam < min_side * 0.7 or diam > max_side_filter):
             continue
         if diam < 0.05:
             continue
-
         circle_poly = Point(ext_circle.center_m[0], ext_circle.center_m[1]).buffer(
             ext_circle.radius_m, quad_segs=32
         )
-        search_radius = max(1.4, min(3.0, diam * 2.5))
-        nearby_texts = text_index.find_nearby(circle_poly, search_radius_m=search_radius)
-        default_cont = TQS_PILLAR_LAYER_CONTINUITY.get(norm_tqs_layer(ext_circle.layer), "INDEFINIDO") if is_tqs else "INDEFINIDO"
-        meta = _parse_pillar_metadata_from_texts(nearby_texts, default_continuity=default_cont)
-
-        if not on_pillar_layer and not meta["tag"]:
-            continue
-
-        idx += 1
-        eff_height = meta["inline_height_m"] if meta["inline_height_m"] is not None else resolved_floor_height
-        eff_height_source = "DXF_TEXT_ANNOTATION" if meta["inline_height_m"] is not None else height_source_default
-
-        area_exact = round(math.pi * (ext_circle.radius_m ** 2), 6)
-        perim_exact = round(2.0 * math.pi * ext_circle.radius_m, 6)
-        confidence = 0.99 if (on_pillar_layer and meta["tag"]) else (0.88 if on_pillar_layer else 0.78)
-
-        cx, cy = ext_circle.center_m
-        r = ext_circle.radius_m
-        recognized.append(
-            RecognizedPillar(
-                temp_id=f"rec_{idx}",
-                tag=meta["tag"],
-                raw_tag_text=meta["raw_tag"],
+        default_cont = (
+            TQS_PILLAR_LAYER_CONTINUITY.get(norm_tqs_layer(ext_circle.layer), "INDEFINIDO")
+            if is_tqs
+            else "INDEFINIDO"
+        )
+        candidates.append(
+            _PillarCandidate(
+                idx=len(candidates),
+                polygon_m=circle_poly,
+                is_circle=True,
+                circle_center=ext_circle.center_m,
+                circle_radius=ext_circle.radius_m,
                 subtype="CIRCULAR",
-                continuity=meta["continuity"],
+                continuity=default_cont,
                 width_m=None,
                 length_m=None,
                 diameter_m=diam,
-                height_m=eff_height,
-                height_source=eff_height_source,
-                section_area_m2=area_exact,
-                perimeter_m=perim_exact,
-                level_start_m=eff_level_start,
-                level_end_m=level_end_m,
+                section_area_m2=round(math.pi * (ext_circle.radius_m ** 2), 6),
+                perimeter_m=round(2.0 * math.pi * ext_circle.radius_m, 6),
                 source_layer=ext_circle.layer,
                 source_handle=ext_circle.handle,
-                confidence_score=confidence,
-                polygon_m=circle_poly,
-                geometry_json={
-                    "kind": "circle",
-                    "center": [round(cx, 4), round(cy, 4)],
-                    "radius": round(r, 4),
-                    "centroid": [round(cx, 4), round(cy, 4)],
-                    "bounds": [round(cx - r, 4), round(cy - r, 4), round(cx + r, 4), round(cy + r, 4)],
-                },
-                declared_dims_m=meta["declared_dims_m"],
-                raw_metadata={
-                    "source_entity_type": "CIRCLE",
-                    "matched_texts": meta["matched_texts"],
-                    "height_source": eff_height_source,
-                    "declared_dims_m": meta["declared_dims_m"],
-                },
+                on_pillar_layer=on_pillar_layer,
+                source_entity_type="CIRCLE",
                 had_geometry_repair=False,
             )
         )
 
-    # 3. Unify TQS section-reduction pairs (touching Layer 3 SEGUE + Layer 4 MORRE)
+    if not candidates:
+        return []
+
+    # 2. Merge TQS section reductions (SEGUE + touching MORRE) BEFORE text assignment
     if is_tqs:
-        recognized = _merge_tqs_section_reductions(recognized)
+        candidates = _merge_tqs_section_reductions_candidates(candidates)
+
+    # 3. Partition texts into clean Tag candidates and Section Dimension candidates
+    all_texts = parse_result.texts
+    tag_texts: list[tuple[int, str, str, ExtractedText, Point]] = []
+    dim_texts: list[tuple[int, dict[str, float], ExtractedText, Point]] = []
+    height_texts: list[tuple[int, float, ExtractedText, Point]] = []
+    cont_texts: list[tuple[int, str, ExtractedText, Point]] = []
+
+    for tidx, txt in enumerate(all_texts):
+        if _DETAIL_TEXT_RE.search(txt.text):
+            continue
+        pt = Point(txt.position_m[0], txt.position_m[1])
+
+        # Pillar tag texts
+        pm = _PILLAR_TAG_RE.search(txt.text)
+        if pm:
+            # In TQS, prioritize Layer 9 (or pillar layers) and avoid Layer 8/10/11/13/99 non-pillar text noise
+            if not is_tqs or txt.layer in ("9", "2", "3", "4", "12", "0") or is_pillar_layer(txt.layer, is_tqs):
+                raw_t = pm.group(1)
+                tag_texts.append((tidx, _normalize_tag(raw_t), raw_t, txt, pt))
+
+        # Section dimension texts (strict TQS Layer 12 hygiene — never borrow Layer 99 architectural parking dims!)
+        is_valid_dim_layer = (
+            (txt.layer in ("12", "9", "2", "3", "4")) if is_tqs else (txt.layer not in ("11", "13"))
+        )
+        if is_valid_dim_layer:
+            dims = _extract_declared_dims(txt.text)
+            if dims:
+                dim_texts.append((tidx, dims, txt, pt))
+
+        # Inline pillar height texts (exclude slab Layer 13 and architectural Layer 99)
+        if not (is_tqs and txt.layer in ("13", "99", "10", "11")):
+            hv = _extract_inline_height(txt.text)
+            if hv is not None:
+                height_texts.append((tidx, hv, txt, pt))
+
+        # Continuity words (for non-TQS named layers)
+        if not is_tqs:
+            cw = _extract_continuity_word(txt.text)
+            if cw:
+                cont_texts.append((tidx, cw, txt, pt))
+
+    leader_links = _build_leader_links(candidates, all_texts, parse_result.leaders)
+
+    # 4. Global 1-to-1 Optimal Bipartite Assignment: Pillar <-> Tag
+    tag_pts = [x[4] for x in tag_texts]
+    tag_tree = STRtree(tag_pts) if tag_pts else None
+    tag_edges: list[tuple[int, int, float]] = []
+
+    if tag_tree is not None:
+        for ci, cand in enumerate(candidates):
+            minx, miny, maxx, maxy = cand.polygon_m.bounds
+            span = max(maxx - minx, maxy - miny)
+            search_r = max(1.6, min(3.2, span * 2.2))
+            qbox = box(minx - search_r, miny - search_r, maxx + search_r, maxy + search_r)
+            for ti_local in tag_tree.query(qbox):
+                ti_l = int(ti_local)
+                tidx, _ntag, _rtag, txt, tpt = tag_texts[ti_l]
+                dist = 0.0 if cand.polygon_m.contains(tpt) else float(cand.polygon_m.distance(tpt))
+                has_ldr = (ci, tidx) in leader_links
+                if dist > search_r and not has_ldr:
+                    continue
+                layer_bonus = -0.35 if (is_tqs and txt.layer == "9") else 0.0
+                ldr_bonus = -1.20 if has_ldr else 0.0
+                cost = dist + layer_bonus + ldr_bonus + 0.05 * float(cand.polygon_m.centroid.distance(tpt))
+                tag_edges.append((ci, ti_l, cost))
+
+            # Also add long-range leader edges up to 6.5m!
+            for ti_l, (tidx, _ntag, _rtag, _txt, tpt) in enumerate(tag_texts):
+                if (ci, tidx) in leader_links:
+                    tag_edges.append((ci, ti_l, 0.05))
+
+    assigned_tag_idx = solve_bipartite_matching(tag_edges, max_cost=3.6)
+
+    # Map pillar -> tag info + allow co-located MORRE/NASCE transition pair (<= 0.90m) to inherit single shared tag
+    cand_tag: dict[int, tuple[str, str, ExtractedText, Point, bool]] = {}
+    for ci, ti_l in assigned_tag_idx.items():
+        tidx, ntag, rtag, txt, tpt = tag_texts[ti_l]
+        cand_tag[ci] = (ntag, rtag, txt, tpt, (ci, tidx) in leader_links)
+
+    if len(candidates) > 1:
+        cand_tree = STRtree([c.polygon_m for c in candidates])
+        for ci, cand in enumerate(candidates):
+            if ci in cand_tag or cand.continuity not in ("MORRE", "NASCE"):
+                continue
+            opp = "NASCE" if cand.continuity == "MORRE" else "MORRE"
+            best_partner = None
+            for pj_raw in cand_tree.query(cand.polygon_m.buffer(0.90)):
+                pj = int(pj_raw)
+                if pj == ci or pj not in cand_tag:
+                    continue
+                other = candidates[pj]
+                if other.continuity != opp:
+                    continue
+                d = float(cand.polygon_m.distance(other.polygon_m))
+                if d <= 0.90 and (best_partner is None or d < best_partner[0]):
+                    best_partner = (d, pj)
+            if best_partner is not None:
+                ntag, rtag, txt, tpt, via_ldr = cand_tag[best_partner[1]]
+                cand_tag[ci] = (ntag, rtag, txt, tpt, via_ldr)
+
+    # 5. Global 1-to-1 Optimal Bipartite Assignment: Pillar <-> Section Dimension (with geometric compatibility!)
+    dim_pts = [x[3] for x in dim_texts]
+    dim_tree = STRtree(dim_pts) if dim_pts else None
+    dim_edges: list[tuple[int, int, float]] = []
+
+    if dim_tree is not None:
+        for ci, cand in enumerate(candidates):
+            minx, miny, maxx, maxy = cand.polygon_m.bounds
+            span = max(maxx - minx, maxy - miny)
+            search_r = max(1.9, min(3.4, span * 2.2))
+            qbox = box(minx - search_r, miny - search_r, maxx + search_r, maxy + search_r)
+            tag_pt = cand_tag[ci][3] if ci in cand_tag else None
+
+            for di_local in dim_tree.query(qbox):
+                di_l = int(di_local)
+                tidx, dims, txt, dpt = dim_texts[di_l]
+                dist = 0.0 if cand.polygon_m.contains(dpt) else float(cand.polygon_m.distance(dpt))
+                has_ldr = (ci, tidx) in leader_links
+                if dist > search_r and not has_ldr:
+                    continue
+
+                # Compute dimensional consistency bonus / penalty so transition pairs NEVER swap dims!
+                dim_adj = 0.0
+                if cand.subtype == "CIRCULAR" and "diameter_m" in dims and cand.diameter_m:
+                    err = abs(cand.diameter_m - dims["diameter_m"])
+                    dim_adj = -0.90 if err <= 0.03 else min(2.2, err * 4.0)
+                elif cand.subtype == "RECTANGULAR" and "width_m" in dims and "length_m" in dims and cand.width_m and cand.length_m:
+                    err = abs(cand.width_m - dims["width_m"]) + abs(cand.length_m - dims["length_m"])
+                    dim_adj = -0.90 if err <= 0.04 else min(2.5, err * 3.5)
+                elif "width_m" in dims and cand.subtype in ("L_SHAPED", "POLYGONAL"):
+                    dim_adj = 0.30
+
+                tag_prox = 0.25 * float(tag_pt.distance(dpt)) if tag_pt is not None else 0.0
+                layer_bonus = -0.25 if (is_tqs and txt.layer == "12") else 0.0
+                ldr_bonus = -1.10 if has_ldr else 0.0
+                cost = dist + tag_prox + dim_adj + layer_bonus + ldr_bonus
+                dim_edges.append((ci, di_l, cost))
+
+    assigned_dim_idx = solve_bipartite_matching(dim_edges, max_cost=3.2)
+
+    # 6. Auxiliary height & continuity lookup indices
+    h_tree = STRtree([x[3] for x in height_texts]) if height_texts else None
+    c_tree = STRtree([x[3] for x in cont_texts]) if cont_texts else None
+
+    recognized: list[RecognizedPillar] = []
+    out_idx = 0
+
+    for ci, cand in enumerate(candidates):
+        tag_entry = cand_tag.get(ci)
+        tag = tag_entry[0] if tag_entry else None
+        raw_tag = tag_entry[1] if tag_entry else None
+        matched_texts: list[str] = []
+        if tag_entry:
+            matched_texts.append(f"[{tag_entry[2].layer}] {tag_entry[2].text}")
+
+        # Non-pillar-layer polygons must have a valid P## tag to qualify as a pillar
+        if not cand.on_pillar_layer and not tag:
+            continue
+
+        declared_dims: dict[str, float] = {}
+        dim_entry_idx = assigned_dim_idx.get(ci)
+        if dim_entry_idx is not None:
+            _tidx, dims_dict, d_txt, _dpt = dim_texts[dim_entry_idx]
+            declared_dims = dict(dims_dict)
+            matched_texts.append(f"[{d_txt.layer}] {d_txt.text}")
+
+        # Inline height near pillar
+        inline_h: float | None = None
+        if h_tree is not None:
+            best_h = None
+            for hi in h_tree.query(cand.polygon_m.buffer(1.4)):
+                _tidx, hv, h_txt, h_pt = height_texts[int(hi)]
+                d = float(cand.polygon_m.distance(h_pt))
+                if d <= 1.4 and (best_h is None or d < best_h[0]):
+                    best_h = (d, hv, h_txt)
+            if best_h is not None:
+                inline_h = best_h[1]
+                matched_texts.append(f"[{best_h[2].layer}] {best_h[2].text}")
+
+        # Continuity word override for non-TQS drawings
+        eff_cont = cand.continuity
+        if not is_tqs and c_tree is not None:
+            best_cw = None
+            for cwi in c_tree.query(cand.polygon_m.buffer(1.6)):
+                _tidx, cw, c_txt, c_pt = cont_texts[int(cwi)]
+                d = float(cand.polygon_m.distance(c_pt))
+                if d <= 1.6 and (best_cw is None or d < best_cw[0]):
+                    best_cw = (d, cw, c_txt)
+            if best_cw is not None:
+                eff_cont = best_cw[1]
+                matched_texts.append(f"[{best_cw[2].layer}] {best_cw[2].text}")
+
+        eff_height = inline_h if inline_h is not None else resolved_floor_height
+        eff_height_source = "DXF_TEXT_ANNOTATION" if inline_h is not None else height_source_default
+
+        # Explainable multi-factor confidence breakdown
+        geom_score = 0.85 if cand.had_geometry_repair else (1.0 if cand.on_pillar_layer else 0.82)
+        tag_score = 1.0 if tag else 0.65
+        dim_score = 0.90
+        if declared_dims:
+            if cand.subtype == "RECTANGULAR" and "width_m" in declared_dims and cand.width_m and cand.length_m:
+                err = max(abs(cand.width_m - declared_dims["width_m"]), abs(cand.length_m - declared_dims["length_m"]))
+                dim_score = 1.0 if err <= 0.02 else (0.85 if err <= 0.05 else 0.55)
+            elif cand.subtype == "CIRCULAR" and "diameter_m" in declared_dims and cand.diameter_m:
+                err = abs(cand.diameter_m - declared_dims["diameter_m"])
+                dim_score = 1.0 if err <= 0.02 else (0.85 if err <= 0.05 else 0.55)
+        topo_score = 1.0 if not cand.had_geometry_repair else 0.80
+        confidence = round(0.35 * geom_score + 0.30 * tag_score + 0.25 * dim_score + 0.10 * topo_score, 2)
+
+        out_idx += 1
+        if cand.is_circle and cand.circle_center and cand.circle_radius:
+            cx, cy = cand.circle_center
+            r = cand.circle_radius
+            geom_json = {
+                "kind": "circle",
+                "center": [round(cx, 4), round(cy, 4)],
+                "radius": round(r, 4),
+                "centroid": [round(cx, 4), round(cy, 4)],
+                "bounds": [round(cx - r, 4), round(cy - r, 4), round(cx + r, 4), round(cy + r, 4)],
+            }
+        else:
+            minx, miny, maxx, maxy = cand.polygon_m.bounds
+            centroid = cand.polygon_m.centroid
+            geom_json = {
+                "kind": "polygon",
+                "points": [[round(x, 4), round(y, 4)] for x, y in cand.polygon_m.exterior.coords],
+                "centroid": [round(centroid.x, 4), round(centroid.y, 4)],
+                "bounds": [round(minx, 4), round(miny, 4), round(maxx, 4), round(maxy, 4)],
+            }
+
+        raw_meta: dict[str, Any] = {
+            "source_entity_type": cand.source_entity_type,
+            "matched_texts": matched_texts,
+            "height_source": eff_height_source,
+            "declared_dims_m": declared_dims,
+            "matched_via_leader": bool(tag_entry and tag_entry[4]),
+            "confidence_breakdown": {
+                "geometry": geom_score,
+                "tag_match": tag_score,
+                "dim_consistency": dim_score,
+                "topology": topo_score,
+            },
+        }
+        if cand.section_reduction_merged:
+            raw_meta["section_reduction_merged"] = True
+            raw_meta["merged_parts_count"] = cand.merged_parts_count
+            raw_meta["merged_handles"] = cand.source_handle
+
+        recognized.append(
+            RecognizedPillar(
+                temp_id=f"rec_{out_idx}",
+                tag=tag,
+                raw_tag_text=raw_tag,
+                subtype=cand.subtype,
+                continuity=eff_cont,
+                width_m=cand.width_m,
+                length_m=cand.length_m,
+                diameter_m=cand.diameter_m,
+                height_m=eff_height,
+                height_source=eff_height_source,
+                section_area_m2=cand.section_area_m2,
+                perimeter_m=cand.perimeter_m,
+                level_start_m=eff_level_start,
+                level_end_m=level_end_m,
+                source_layer=cand.source_layer,
+                source_handle=cand.source_handle,
+                confidence_score=confidence,
+                polygon_m=cand.polygon_m,
+                geometry_json=geom_json,
+                declared_dims_m=declared_dims,
+                raw_metadata=raw_meta,
+                had_geometry_repair=cand.had_geometry_repair,
+            )
+        )
 
     def _sort_key(p: RecognizedPillar):
         if p.tag:
-            m = re.match(r"^P(\d+)([A-Z]?)$", p.tag)
+            m = re.match(r"^([A-Z]+)(\d+)([A-Z]?)$", p.tag)
             if m:
-                return (0, int(m.group(1)), m.group(2), p.source_handle)
-            return (1, 0, p.tag, p.source_handle)
+                return (0, m.group(1), int(m.group(2)), m.group(3), p.source_handle)
+            return (1, p.tag, 0, "", p.source_handle)
         c = p.geometry_json.get("centroid", [0.0, 0.0])
-        return (2, 0, f"{-c[1]:010.3f}_{c[0]:010.3f}", p.source_handle)
+        return (2, "", 0, f"{-c[1]:010.3f}_{c[0]:010.3f}", p.source_handle)
 
     recognized.sort(key=_sort_key)
     return recognized

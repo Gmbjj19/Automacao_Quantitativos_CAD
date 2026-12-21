@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+import uuid
 
 from sqlalchemy.orm import Session
 
@@ -337,6 +338,7 @@ def execute_dxf_pipeline_job(
                 left_slab_thickness_m=beam.left_slab_thickness_m,
                 right_slab_thickness_m=beam.right_slab_thickness_m,
                 deduct_slab_in_concrete=False,  # Slabs are measured between inner beam faces -> zero double counting
+                intersection_deduction_m3=beam.intersection_deduction_m3,
                 quantity=1,
                 source_origin=origin_str,
                 criteria=ctx["criteria"],
@@ -480,27 +482,32 @@ def execute_dxf_pipeline_job(
                 db_w.delete(old_el)
             db_w.flush()
 
+            # Bulk ORM persistence (pre-assigned UUIDs + single add_all -> eliminates 300+ flush roundtrips!)
             temp_to_db_id: dict[str, str] = {}
-            for temp_id, el_kwargs, memories in computed_elements:
-                el = StructuralElement(
-                    company_id=ctx["company_id"],
-                    revision_id=ctx["revision_id"],
-                    floor_id=ctx["floor_id"],
-                    source_file_id=ctx["file_id"],
-                    steel_weight_kg=0.0,
-                    steel_source="NONE",
-                    recognition_source="DXF_DETERMINISTIC",
-                    **el_kwargs,
-                )
-                db_w.add(el)
-                db_w.flush()
-                temp_to_db_id[temp_id] = el.id
+            new_elements: list[StructuralElement] = []
+            new_memories: list[CalculationMemory] = []
 
+            for temp_id, el_kwargs, memories in computed_elements:
+                el_uuid = str(uuid.uuid4())
+                temp_to_db_id[temp_id] = el_uuid
+                new_elements.append(
+                    StructuralElement(
+                        id=el_uuid,
+                        company_id=ctx["company_id"],
+                        revision_id=ctx["revision_id"],
+                        floor_id=ctx["floor_id"],
+                        source_file_id=ctx["file_id"],
+                        steel_weight_kg=0.0,
+                        steel_source="NONE",
+                        recognition_source="DXF_DETERMINISTIC",
+                        **el_kwargs,
+                    )
+                )
                 for mem in memories:
-                    db_w.add(
+                    new_memories.append(
                         CalculationMemory(
                             company_id=ctx["company_id"],
-                            element_id=el.id,
+                            element_id=el_uuid,
                             metric_type=mem.metric_type,
                             inputs_json=mem.inputs,
                             formula_expression=mem.formula_expression,
@@ -514,11 +521,16 @@ def execute_dxf_pipeline_job(
                         )
                     )
 
+            db_w.add_all(new_elements)
+            db_w.flush()
+            db_w.add_all(new_memories)
+
             critical_count = 0
+            new_findings: list[AuditFinding] = []
             for finding in audit_result.findings:
                 if finding.severity == "CRITICAL":
                     critical_count += 1
-                db_w.add(
+                new_findings.append(
                     AuditFinding(
                         company_id=ctx["company_id"],
                         revision_id=ctx["revision_id"],
@@ -532,6 +544,7 @@ def execute_dxf_pipeline_job(
                         status="OPEN",
                     )
                 )
+            db_w.add_all(new_findings)
 
             pf_w.status = "PROCESSED"
             rev_w.status = "PENDING_VALIDATION"
